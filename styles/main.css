@@ -1,6 +1,6 @@
 /* DoseWeave - Ultra-Modern Healthcare SaaS Design System */
 
-@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Inter:wght@400;500;600;700&display=swap');
+/* Fonts loaded via @import in the app.py style block */
 
 :root {
   --primary: #2563EB;
@@ -90,24 +90,21 @@ header {
 }
 
 .stDeployButton,
+.stAppDeployButton,
+#MainMenu,
+footer,
+header[data-testid="stHeader"],
 div[data-testid="stToolbar"],
 div[data-testid="stDecoration"],
 div[data-testid="stStatusWidget"],
+[data-testid="stAppDeployButton"],
+[data-testid="stHeaderActionElements"],
 #manage-app-button,
 .viewerBadge_container__1QSob,
 .styles_viewerBadge__CvCae,
 [data-testid="manage-app-button"] {
   visibility: hidden !important;
   display: none !important;
-}
-
-/* Remove Leaflet / OpenStreetMap map watermarks and attributions */
-.leaflet-control-attribution,
-.leaflet-bottom.leaflet-right,
-.leaflet-control-attribution a {
-  display: none !important;
-  visibility: hidden !important;
-  opacity: 0 !important;
 }
 
 /* Main Container Max-Width and Clean Padding */
@@ -1007,11 +1004,38 @@ div[class*="st-key-topnav_home_btn"] button:hover {
   }
 }
 
-/* 4. 4-Step Process Staggered Entrance Animations */
+/* 4. 4-Step Process Staggered Entrance Animations + EQUAL-HEIGHT CARDS */
+div[data-testid="stHorizontalBlock"]:has(.step-card) {
+  display: flex !important;
+  align-items: stretch !important;
+}
+
+div[data-testid="stHorizontalBlock"]:has(.step-card) > div[data-testid="column"] {
+  display: flex !important;
+  flex-direction: column !important;
+}
+
+div[data-testid="stHorizontalBlock"]:has(.step-card) > div[data-testid="column"] > div {
+  height: 100% !important;
+  display: flex !important;
+  flex-direction: column !important;
+}
+
 .step-card {
   animation-duration: 0.75s;
   animation-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
   animation-fill-mode: both;
+  /* Uniform dimensions across all 4 cards */
+  min-height: 250px !important;
+  height: 100% !important;
+  display: flex !important;
+  flex-direction: column !important;
+  justify-content: flex-start !important;
+  box-sizing: border-box !important;
+}
+
+.step-card-desc {
+  flex: 1 1 auto !important;
 }
 
 .step-card-1 {

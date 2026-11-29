@@ -1,14 +1,22 @@
 {
-  "best_model": "Logistic Regression",
-  "best_f1_macro": 0.9644417895781155,
+  "model_version": "2.0.0-noncircular",
+  "best_model": "MLP Neural Net",
+  "best_f1_macro": 0.9558026145659703,
+  "clinical_validation_status": "EXPERIMENTAL_SYNTHETIC_BENCHMARK_ONLY",
+  "disclaimer": "Metrics reflect performance on synthetic benchmark data only, not real-world clinical accuracy.",
   "candidates": {
     "Logistic Regression": {
-      "cv_f1_macro_mean": 0.9640236550964133,
-      "cv_f1_macro_std": 0.0030715619807100015,
-      "test_accuracy": 0.966,
-      "test_precision_macro": 0.9641314227210164,
-      "test_recall_macro": 0.9648900708666789,
-      "test_f1_macro": 0.9644417895781155,
+      "cv_f1_macro_mean": 0.9480477716553375,
+      "cv_f1_macro_std": 0.0028393206288658997,
+      "test_accuracy": 0.95325,
+      "test_precision_macro": 0.950377843301435,
+      "test_recall_macro": 0.9511916292864454,
+      "test_f1_macro": 0.9506884274367229,
+      "roc_auc_macro": 0.9953600012084953,
+      "pr_auc_macro": 0.9897003614560517,
+      "high_risk_fnr": 0.05212211466865227,
+      "high_risk_fpr": 0.015054572826496047,
+      "high_risk_brier_score": 0.019935008118740577,
       "confusion_matrix": [
         [
           1482,
@@ -17,13 +25,13 @@
         ],
         [
           38,
-          1081,
-          17
+          1058,
+          40
         ],
         [
           0,
-          42,
-          1301
+          70,
+          1273
         ]
       ],
       "classification_report": {
@@ -34,144 +42,280 @@
           "support": 1521.0
         },
         "MODERATE RISK": {
-          "precision": 0.9302925989672978,
-          "recall": 0.9515845070422535,
-          "f1-score": 0.9408181026979983,
+          "precision": 0.9065981148243359,
+          "recall": 0.9313380281690141,
+          "f1-score": 0.9188015631784628,
           "support": 1136.0
         },
         "HIGH RISK": {
-          "precision": 0.9871016691957512,
-          "recall": 0.9687267311988086,
-          "f1-score": 0.9778278842540399,
+          "precision": 0.9695354150799695,
+          "recall": 0.9478778853313478,
+          "f1-score": 0.9585843373493976,
           "support": 1343.0
         },
-        "accuracy": 0.966,
+        "accuracy": 0.95325,
         "macro avg": {
-          "precision": 0.9641314227210164,
-          "recall": 0.9648900708666789,
-          "f1-score": 0.9644417895781155,
+          "precision": 0.950377843301435,
+          "recall": 0.9511916292864454,
+          "f1-score": 0.9506884274367229,
           "support": 4000.0
         },
         "weighted avg": {
-          "precision": 0.9663662335391859,
-          "recall": 0.966,
-          "f1-score": 0.9661198882272483,
+          "precision": 0.9537391302232113,
+          "recall": 0.95325,
+          "f1-score": 0.9534061701304666,
           "support": 4000.0
         }
       }
     },
     "Random Forest": {
-      "cv_f1_macro_mean": 0.9425092899582557,
-      "cv_f1_macro_std": 0.0034681265868782524,
-      "test_accuracy": 0.943,
-      "test_precision_macro": 0.9405824823806249,
-      "test_recall_macro": 0.9422905275509948,
-      "test_f1_macro": 0.9408277940679014,
+      "cv_f1_macro_mean": 0.9153126937828029,
+      "cv_f1_macro_std": 0.0047526157345652974,
+      "test_accuracy": 0.9205,
+      "test_precision_macro": 0.9188516026287846,
+      "test_recall_macro": 0.9186405151453344,
+      "test_f1_macro": 0.9177196986758648,
+      "roc_auc_macro": 0.9880682805400928,
+      "pr_auc_macro": 0.9703297135770511,
+      "high_risk_fnr": 0.09158600148920328,
+      "high_risk_fpr": 0.007150922092585623,
+      "high_risk_brier_score": 0.028821534036342848,
       "confusion_matrix": [
         [
-          1449,
-          72,
+          1435,
+          86,
           0
         ],
         [
-          50,
-          1065,
-          21
+          90,
+          1027,
+          19
         ],
         [
           0,
-          85,
-          1258
+          123,
+          1220
         ]
       ],
       "classification_report": {
         "LOW RISK": {
-          "precision": 0.9666444296197465,
-          "recall": 0.9526627218934911,
-          "f1-score": 0.9596026490066225,
+          "precision": 0.940983606557377,
+          "recall": 0.9434582511505588,
+          "f1-score": 0.9422193040052528,
           "support": 1521.0
         },
         "MODERATE RISK": {
-          "precision": 0.8715220949263502,
-          "recall": 0.9375,
-          "f1-score": 0.9033078880407125,
+          "precision": 0.830906148867314,
+          "recall": 0.9040492957746479,
+          "f1-score": 0.8659359190556493,
           "support": 1136.0
         },
         "HIGH RISK": {
-          "precision": 0.983580922595778,
-          "recall": 0.9367088607594937,
-          "f1-score": 0.9595728451563692,
+          "precision": 0.9846650524616626,
+          "recall": 0.9084139985107967,
+          "f1-score": 0.9450038729666925,
           "support": 1343.0
         },
-        "accuracy": 0.943,
+        "accuracy": 0.9205,
         "macro avg": {
-          "precision": 0.9405824823806249,
-          "recall": 0.9422905275509948,
-          "f1-score": 0.9408277940679014,
+          "precision": 0.9188516026287846,
+          "recall": 0.9186405151453344,
+          "f1-score": 0.9177196986758648,
           "support": 4000.0
         },
         "weighted avg": {
-          "precision": 0.9453161140835246,
-          "recall": 0.943,
-          "f1-score": 0.9436049302495815,
+          "precision": 0.9243876540357631,
+          "recall": 0.9205,
+          "f1-score": 0.921489741708369,
+          "support": 4000.0
+        }
+      }
+    },
+    "Gradient Boosting": {
+      "cv_f1_macro_mean": 0.9483043628120704,
+      "cv_f1_macro_std": 0.004082097936329859,
+      "test_accuracy": 0.95175,
+      "test_precision_macro": 0.9493180136295307,
+      "test_recall_macro": 0.9500704779080817,
+      "test_f1_macro": 0.9494862810613686,
+      "roc_auc_macro": 0.9946532714023962,
+      "pr_auc_macro": 0.9836042643899122,
+      "high_risk_fnr": 0.05286671630677588,
+      "high_risk_fpr": 0.009032743695897629,
+      "high_risk_brier_score": 0.017773562014423226,
+      "confusion_matrix": [
+        [
+          1474,
+          47,
+          0
+        ],
+        [
+          51,
+          1061,
+          24
+        ],
+        [
+          0,
+          71,
+          1272
+        ]
+      ],
+      "classification_report": {
+        "LOW RISK": {
+          "precision": 0.9665573770491803,
+          "recall": 0.9690992767915845,
+          "f1-score": 0.9678266579120157,
+          "support": 1521.0
+        },
+        "MODERATE RISK": {
+          "precision": 0.8999151823579304,
+          "recall": 0.9339788732394366,
+          "f1-score": 0.9166306695464362,
+          "support": 1136.0
+        },
+        "HIGH RISK": {
+          "precision": 0.9814814814814815,
+          "recall": 0.9471332836932241,
+          "f1-score": 0.9640015157256536,
+          "support": 1343.0
+        },
+        "accuracy": 0.95175,
+        "macro avg": {
+          "precision": 0.9493180136295307,
+          "recall": 0.9500704779080817,
+          "f1-score": 0.9494862810613686,
+          "support": 4000.0
+        },
+        "weighted avg": {
+          "precision": 0.9526417618200105,
+          "recall": 0.95175,
+          "f1-score": 0.9520027057271201,
+          "support": 4000.0
+        }
+      }
+    },
+    "MLP Neural Net": {
+      "cv_f1_macro_mean": 0.9537736644723921,
+      "cv_f1_macro_std": 0.0042292919366439955,
+      "test_accuracy": 0.9575,
+      "test_precision_macro": 0.9550926494685578,
+      "test_recall_macro": 0.9574682685527289,
+      "test_f1_macro": 0.9558026145659703,
+      "roc_auc_macro": 0.9968723210503093,
+      "pr_auc_macro": 0.9928660528418362,
+      "high_risk_fnr": 0.04765450483991065,
+      "high_risk_fpr": 0.00639819345126082,
+      "high_risk_brier_score": 0.01466508029352491,
+      "confusion_matrix": [
+        [
+          1461,
+          60,
+          0
+        ],
+        [
+          29,
+          1090,
+          17
+        ],
+        [
+          0,
+          64,
+          1279
+        ]
+      ],
+      "classification_report": {
+        "LOW RISK": {
+          "precision": 0.9805369127516779,
+          "recall": 0.960552268244576,
+          "f1-score": 0.9704417137163733,
+          "support": 1521.0
+        },
+        "MODERATE RISK": {
+          "precision": 0.8978583196046128,
+          "recall": 0.9595070422535211,
+          "f1-score": 0.9276595744680851,
+          "support": 1136.0
+        },
+        "HIGH RISK": {
+          "precision": 0.9868827160493827,
+          "recall": 0.9523454951600894,
+          "f1-score": 0.969306555513452,
+          "support": 1343.0
+        },
+        "accuracy": 0.9575,
+        "macro avg": {
+          "precision": 0.9550926494685578,
+          "recall": 0.9574682685527289,
+          "f1-score": 0.9558026145659703,
+          "support": 4000.0
+        },
+        "weighted avg": {
+          "precision": 0.9591867957551158,
+          "recall": 0.9575,
+          "f1-score": 0.9579104568032287,
           "support": 4000.0
         }
       }
     },
     "XGBoost": {
-      "cv_f1_macro_mean": 0.955186040496835,
-      "cv_f1_macro_std": 0.002677687301320563,
-      "test_accuracy": 0.95775,
-      "test_precision_macro": 0.9555340512902532,
-      "test_recall_macro": 0.9557206460024652,
-      "test_f1_macro": 0.9555766556990083,
+      "cv_f1_macro_mean": 0.9492116371355799,
+      "cv_f1_macro_std": 0.003442718410367273,
+      "test_accuracy": 0.95575,
+      "test_precision_macro": 0.9534770621348164,
+      "test_recall_macro": 0.9540935411803698,
+      "test_f1_macro": 0.9536151468221465,
+      "roc_auc_macro": 0.9951380942020577,
+      "pr_auc_macro": 0.9864372640522348,
+      "high_risk_fnr": 0.049143708116157855,
+      "high_risk_fpr": 0.008280015054572827,
+      "high_risk_brier_score": 0.016879402101039886,
       "confusion_matrix": [
         [
-          1483,
-          38,
+          1480,
+          41,
           0
         ],
         [
-          47,
-          1060,
-          29
+          48,
+          1066,
+          22
         ],
         [
           0,
-          55,
-          1288
+          66,
+          1277
         ]
       ],
       "classification_report": {
         "LOW RISK": {
-          "precision": 0.969281045751634,
-          "recall": 0.9750164365548981,
-          "f1-score": 0.9721402818747952,
+          "precision": 0.9685863874345549,
+          "recall": 0.9730440499671269,
+          "f1-score": 0.9708101016726796,
           "support": 1521.0
         },
         "MODERATE RISK": {
-          "precision": 0.9193408499566349,
-          "recall": 0.9330985915492958,
-          "f1-score": 0.926168632590651,
+          "precision": 0.9087809036658141,
+          "recall": 0.9383802816901409,
+          "f1-score": 0.9233434387180598,
           "support": 1136.0
         },
         "HIGH RISK": {
-          "precision": 0.9779802581624905,
-          "recall": 0.9590469099032017,
-          "f1-score": 0.968421052631579,
+          "precision": 0.9830638953040801,
+          "recall": 0.9508562918838421,
+          "f1-score": 0.9666919000757003,
           "support": 1343.0
         },
-        "accuracy": 0.95775,
+        "accuracy": 0.95575,
         "macro avg": {
-          "precision": 0.9555340512902532,
-          "recall": 0.9557206460024652,
-          "f1-score": 0.9555766556990083,
+          "precision": 0.9534770621348164,
+          "recall": 0.9540935411803698,
+          "f1-score": 0.9536151468221465,
           "support": 4000.0
         },
         "weighted avg": {
-          "precision": 0.9580187907127993,
-          "recall": 0.95775,
-          "f1-score": 0.9578356022596883,
+          "precision": 0.9564624533114257,
+          "recall": 0.95575,
+          "f1-score": 0.9559468832073817,
           "support": 4000.0
         }
       }
@@ -189,12 +333,6 @@
     "num__drug_food_interaction_count",
     "num__symptom_count",
     "num__severe_symptom_count",
-    "num__age_risk_score",
-    "num__health_condition_risk_score",
-    "num__dosage_risk_score",
-    "num__interaction_risk_score",
-    "num__food_interaction_risk_score",
-    "num__symptom_risk_score",
     "cat__gender_Female",
     "cat__gender_Male",
     "cat__age_group_Geriatric (65+)",
@@ -229,58 +367,7 @@
     "bin__loss_of_consciousness",
     "bin__seizure"
   ],
-  "top_feature_importances": {
-    "num__severe_symptom_count": 4.275053918761693,
-    "num__symptom_risk_score": 4.173565160666653,
-    "num__dosage_risk_score": 3.476046228154523,
-    "num__interaction_risk_score": 2.819873952670882,
-    "num__health_condition_risk_score": 2.2929153365226598,
-    "num__food_interaction_risk_score": 2.033852202093904,
-    "num__interaction_severity_score": 1.8072236157375883,
-    "num__age_risk_score": 1.5781980711890788,
-    "bin__dosage_deviation_flag": 1.1253108743625304,
-    "num__known_drug_drug_interaction_count": 1.0206376011258402,
-    "cat__age_group_Geriatric (65+)": 0.9018237550590958,
-    "bin__chest_pain": 0.8259297831450998,
-    "bin__duplicate_active_ingredient_flag": 0.8157862941630883,
-    "bin__difficulty_breathing": 0.7994624001718605,
-    "bin__frequency_risk_flag": 0.7840179126007719,
-    "bin__multiple_medicines_taken_together": 0.7701913845891939,
-    "num__symptom_count": 0.7604206576367648,
-    "bin__liver_disease": 0.6733885217114959,
-    "bin__drug_alcohol_interaction_flag": 0.6727739135102597,
-    "cat__age_group_Middle-aged (46-65)": 0.6505301084624002,
-    "bin__kidney_disease": 0.6386347267616195,
-    "bin__unknown_dosage_flag": 0.5014317058937771,
-    "cat__gender_Male": 0.4759470504226408,
-    "cat__gender_Female": 0.47334084781146896,
-    "bin__heart_disease": 0.4286889909356652,
-    "num__age": 0.41026482747210685,
-    "cat__age_group_Young Adult (18-45)": 0.38601513805600546,
-    "bin__confusion": 0.37138544734918194,
-    "bin__loss_of_consciousness": 0.3641073554025332,
-    "bin__vomiting": 0.31054175302613674,
-    "bin__dizziness": 0.3059985088086488,
-    "bin__abdominal_pain": 0.2970308442277888,
-    "bin__nausea": 0.29265548781425677,
-    "bin__drowsiness": 0.24630083062776906,
-    "bin__seizure": 0.2399865805062488,
-    "num__drug_food_interaction_count": 0.23791193091381732,
-    "bin__diabetes": 0.22111091466542407,
-    "bin__vitamin_k_food_flag": 0.12237684747133148,
-    "num__number_of_health_conditions": 0.11055455037474478,
-    "bin__food_consumed_with_medicine": 0.09603090448974227,
-    "bin__grapefruit_flag": 0.09394671232491358,
-    "bin__caffeine_flag": 0.07881742441414744,
-    "bin__milk_flag": 0.07778281240451725,
-    "bin__supplement_interaction_flag": 0.0763492583514137,
-    "num__number_of_medicines": 0.06828450268137064,
-    "bin__alcohol_flag": 0.052177089367779726,
-    "bin__herbal_supplement_flag": 0.040580699283302366,
-    "num__number_of_known_allergies": 0.03772143789850032,
-    "num__weight": 0.02605662315896423,
-    "num__medicine_class_count": 0.025424564532448058
-  },
+  "top_feature_importances": {},
   "target_classes": {
     "0": "LOW RISK",
     "1": "MODERATE RISK",
@@ -288,6 +375,7 @@
   },
   "dataset_metadata": {
     "samples": 20000,
-    "source": "FDA FAERS & SIDER hybrid derived clinical rules with synthetic controlled scenarios"
+    "circular_features_removed": true,
+    "source": "Synthetic controlled scenarios (medication_risk_dataset.csv)"
   }
 }

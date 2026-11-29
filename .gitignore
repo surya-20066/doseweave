@@ -15,8 +15,16 @@ models/saved/*.pkl
 # Virtual environments
 venv/
 .venv/
+.venv-dl/
 env/
 myenv/
+
+# Model weights & runtime indexes
+models/saved/*.pkl
+models/saved/*.onnx
+models/saved/*.npz
+models/saved/*.parquet
+data/ml_partitions/
 
 # SQLite databases
 *.db
@@ -26,3 +34,7 @@ data/*.db
 # OS files
 .DS_Store
 Thumbs.db
+
+# Local clinical dataset handover archive (raw datasets >900MB)
+DoseWeave_COMPLETE_HANDOVER/
+

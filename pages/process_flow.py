@@ -7,14 +7,23 @@ Orchestrates the 4-step sequential clinical pipeline:
   Step 4: NEARBY HEALTHCARE LOCATIONS
 """
 
+import importlib
 import streamlit as st
-from database.database import get_patient_by_user, get_assessment_history, get_patient_bundle
+from database.database import get_patient_bundle
 
-# Import the 4 underlying pages
-from pages.patient_info import render_patient_info
-from pages.risk_prediction import render_risk_prediction
-from pages.ai_reminder import render_ai_reminder
-from pages.nearby_hospitals import render_nearby_hospitals
+
+def _lazy_step(module_path: str, attr: str):
+    """Lazily imports a workflow step renderer only when that step is active."""
+    def _runner(*args, **kwargs):
+        mod = importlib.import_module(module_path)
+        return getattr(mod, attr)(*args, **kwargs)
+    return _runner
+
+
+render_patient_info = _lazy_step("pages.patient_info", "render_patient_info")
+render_risk_prediction = _lazy_step("pages.risk_prediction", "render_risk_prediction")
+render_ai_reminder = _lazy_step("pages.ai_reminder", "render_ai_reminder")
+render_nearby_hospitals = _lazy_step("pages.nearby_hospitals", "render_nearby_hospitals")
 
 def render_process_flow():
     user = st.session_state.get("user")

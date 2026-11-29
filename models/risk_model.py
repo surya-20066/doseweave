@@ -1,10 +1,12 @@
 """
 DoseWeave - Risk Classifier Definitions
-Wraps model configurations for Logistic Regression, Random Forest, and XGBoost.
+Candidate models: Logistic Regression, Random Forest, Gradient Boosting, XGBoost, and MLP.
 """
 
 from sklearn.linear_model import LogisticRegression
-from sklearn.ensemble import RandomForestClassifier
+from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier
+from sklearn.neural_network import MLPClassifier
+
 
 def get_candidate_models(random_state: int = 42):
     """Returns candidate estimators dictionary for benchmark and cross-validation."""
@@ -12,7 +14,7 @@ def get_candidate_models(random_state: int = 42):
         "Logistic Regression": LogisticRegression(
             max_iter=1000,
             class_weight="balanced",
-            random_state=random_state
+            random_state=random_state,
         ),
         "Random Forest": RandomForestClassifier(
             n_estimators=200,
@@ -20,8 +22,20 @@ def get_candidate_models(random_state: int = 42):
             min_samples_split=5,
             class_weight="balanced",
             random_state=random_state,
-            n_jobs=-1
-        )
+            n_jobs=-1,
+        ),
+        "Gradient Boosting": GradientBoostingClassifier(
+            n_estimators=150,
+            max_depth=5,
+            learning_rate=0.08,
+            random_state=random_state,
+        ),
+        "MLP Neural Net": MLPClassifier(
+            hidden_layer_sizes=(64, 32),
+            max_iter=300,
+            early_stopping=True,
+            random_state=random_state,
+        ),
     }
 
     try:
@@ -32,7 +46,7 @@ def get_candidate_models(random_state: int = 42):
             learning_rate=0.08,
             subsample=0.85,
             eval_metric="mlogloss",
-            random_state=random_state
+            random_state=random_state,
         )
     except ImportError:
         pass

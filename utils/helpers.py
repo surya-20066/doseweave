@@ -7,8 +7,15 @@ import math
 from datetime import datetime
 from typing import Optional, Dict, Any, Tuple
 
-def calculate_bmi(weight_kg: float, height_cm: float) -> Tuple[Optional[float], str]:
+def calculate_bmi(weight_kg: Optional[float], height_cm: Optional[float]) -> Tuple[Optional[float], str]:
     """Calculate BMI and return value with clinical category."""
+    if weight_kg is None or height_cm is None:
+        return None, "Unknown"
+    try:
+        weight_kg = float(weight_kg)
+        height_cm = float(height_cm)
+    except (TypeError, ValueError):
+        return None, "Unknown"
     if weight_kg <= 0 or height_cm <= 0:
         return None, "Unknown"
     height_m = height_cm / 100.0

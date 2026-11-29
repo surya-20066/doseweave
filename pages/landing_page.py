@@ -96,13 +96,13 @@ def render_landing_page():
 
     with c1:
         st.markdown("""
-            <div class="clean-card step-card step-card-1" style="height: 100%; border-top: 4px solid #2563EB; padding: 1.25rem;">
+            <div class="clean-card step-card step-card-1" style="border-top: 4px solid #2563EB; padding: 1.25rem;">
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
                     <span class="floating-icon" style="font-size: 1.8rem;">👤</span>
                     <span style="background: #EFF6FF; color: #2563EB; font-weight: 800; font-size: 0.75rem; padding: 3px 8px; border-radius: 9999px; border: 1px solid #DBEAFE;">STEP 1</span>
                 </div>
                 <div style="font-size: 1.05rem; font-weight: 800; color: #0F172A; margin-bottom: 0.45rem;">COLLECT USER DATA</div>
-                <div style="font-size: 0.85rem; color: #64748B; line-height: 1.55;">
+                <div class="step-card-desc" style="font-size: 0.85rem; color: #64748B; line-height: 1.55;">
                     Enter and securely store patient information, medication details, food information, allergies and symptoms.
                 </div>
             </div>
@@ -110,13 +110,13 @@ def render_landing_page():
 
     with c2:
         st.markdown("""
-            <div class="clean-card step-card step-card-2" style="height: 100%; border-top: 4px solid #4F46E5; padding: 1.25rem;">
+            <div class="clean-card step-card step-card-2" style="border-top: 4px solid #4F46E5; padding: 1.25rem;">
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
                     <span class="floating-icon-delayed" style="font-size: 1.8rem;">⚡</span>
                     <span style="background: #EEF2FF; color: #4F46E5; font-weight: 800; font-size: 0.75rem; padding: 3px 8px; border-radius: 9999px; border: 1px solid #C7D2FE;">STEP 2</span>
                 </div>
                 <div style="font-size: 1.05rem; font-weight: 800; color: #0F172A; margin-bottom: 0.45rem;">ANALYSE THE RISK</div>
-                <div style="font-size: 0.85rem; color: #64748B; line-height: 1.55;">
+                <div class="step-card-desc" style="font-size: 0.85rem; color: #64748B; line-height: 1.55;">
                     Use the trained machine learning model to analyse medication-related risk.
                 </div>
             </div>
@@ -124,13 +124,13 @@ def render_landing_page():
 
     with c3:
         st.markdown("""
-            <div class="clean-card step-card step-card-3" style="height: 100%; border-top: 4px solid #0D9488; padding: 1.25rem;">
+            <div class="clean-card step-card step-card-3" style="border-top: 4px solid #0D9488; padding: 1.25rem;">
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
                     <span class="floating-icon" style="font-size: 1.8rem;">🔔</span>
                     <span style="background: #CCFBF1; color: #0F766E; font-weight: 800; font-size: 0.75rem; padding: 3px 8px; border-radius: 9999px; border: 1px solid #99F6E4;">STEP 3</span>
                 </div>
                 <div style="font-size: 1.05rem; font-weight: 800; color: #0F172A; margin-bottom: 0.45rem;">AI REMINDER SYSTEM</div>
-                <div style="font-size: 0.85rem; color: #64748B; line-height: 1.55;">
+                <div class="step-card-desc" style="font-size: 0.85rem; color: #64748B; line-height: 1.55;">
                     Generate interaction-aware multi-medicine schedules, receive verified timing recommendations, and manage daily dose reminders.
                 </div>
             </div>
@@ -138,13 +138,13 @@ def render_landing_page():
 
     with c4:
         st.markdown("""
-            <div class="clean-card step-card step-card-4" style="height: 100%; border-top: 4px solid #10B981; padding: 1.25rem;">
+            <div class="clean-card step-card step-card-4" style="border-top: 4px solid #10B981; padding: 1.25rem;">
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
                     <span class="floating-icon-delayed" style="font-size: 1.8rem;">🏥</span>
                     <span style="background: #ECFDF5; color: #047857; font-weight: 800; font-size: 0.75rem; padding: 3px 8px; border-radius: 9999px; border: 1px solid #A7F3D0;">STEP 4</span>
                 </div>
                 <div style="font-size: 1.05rem; font-weight: 800; color: #0F172A; margin-bottom: 0.45rem;">NEARBY HEALTHCARE LOCATIONS</div>
-                <div style="font-size: 0.85rem; color: #64748B; line-height: 1.55;">
+                <div class="step-card-desc" style="font-size: 0.85rem; color: #64748B; line-height: 1.55;">
                     Directly and dynamically locate nearby hospitals and emergency facilities based on your live geolocation.
                 </div>
             </div>

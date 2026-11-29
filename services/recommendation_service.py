@@ -172,5 +172,142 @@ class RecommendationService:
 
         return recommendations
 
+    def generate_scheduling_recommendations(
+        self,
+        schedule_result: Dict[str, Any],
+        patient: Dict[str, Any] = None,
+        medications: List[Dict[str, Any]] = None,
+        symptoms: List[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Generates dynamic, patient-specific, evidence-grounded clinical recommendations
+        for scheduling outcomes, non-time-resolvable interactions, contraindications,
+        and unresolved clinical constraints.
+        Never prescribes, substitutes, or advises abrupt discontinuation.
+        """
+        patient = patient or {}
+        medications = [m for m in (medications or []) if m]
+        symptoms = [s for s in (symptoms or []) if s]
+        classified = schedule_result.get("classified_interactions", [])
+        unresolved = schedule_result.get("unresolved_information", [])
+        infeasible = schedule_result.get("infeasible_reasons", [])
+        recs: List[Dict[str, Any]] = []
+
+        conditions_low = " ".join(str(c).lower() for c in (patient.get("conditions") or []))
+        has_bleeding_risk = any(k in conditions_low for k in ("bleed", "ulcer", "hemorrhag", "gastritis", "anemia", "thrombocytop"))
+        has_renal = any(k in conditions_low for k in ("kidney", "renal", "ckd")) or str(patient.get("kidney_condition", "")).lower() not in ("", "none", "unknown")
+        has_hepatic = any(k in conditions_low for k in ("liver", "hepatic", "cirrhosis")) or str(patient.get("liver_condition", "")).lower() not in ("", "none", "unknown")
+        age = patient.get("age")
+        is_elderly = age is not None and int(age) >= 65
+
+        for inter in classified:
+            cls = inter.get("classification")
+            pair = inter.get("pair")
+            sev = inter.get("severity")
+            mech = inter.get("mechanism")
+            cons = inter.get("consequences")
+            evid = inter.get("evidence")
+
+            if cls == "CONTRAINDICATED":
+                recs.append({
+                    "pair": pair,
+                    "severity": sev,
+                    "urgency": "Urgent — Do Not Co-Administer",
+                    "summary": f"Contraindicated combination ({pair}): {cons}",
+                    "why_timing_insufficient": f"Mechanism: {mech} Separating doses by hours does not prevent this pharmacodynamic hazard.",
+                    "management_options": "Do not activate this combination automatically. Contact your prescribing physician or pharmacist promptly to review alternative non-interacting therapy.",
+                    "monitoring": "Watch for severe dizziness, fainting, chest discomfort, or unusual weakness; seek emergency care if acute symptoms occur.",
+                    "questions_for_doctor": [
+                        f"Can one of {pair} be replaced with a non-contraindicated alternative?",
+                        "What warning signs require immediate emergency evaluation?",
+                    ],
+                    "evidence": evid,
+                })
+            elif cls == "NON_TIME_RESOLVABLE":
+                extra_risk = []
+                if has_bleeding_risk or "bleed" in (cons + mech).lower():
+                    if has_bleeding_risk:
+                        extra_risk.append("Your documented bleeding/GI history further elevates hemorrhage risk.")
+                if has_renal:
+                    extra_risk.append("Documented kidney impairment can increase systemic drug accumulation.")
+                if has_hepatic:
+                    extra_risk.append("Documented liver condition may alter hepatic drug clearance.")
+                if is_elderly:
+                    extra_risk.append(f"Age ({age}y) increases sensitivity to adverse drug effects.")
+
+                recs.append({
+                    "pair": pair,
+                    "severity": sev,
+                    "urgency": "Prompt Prescriber Review Required",
+                    "summary": f"Non-time-resolvable {sev} interaction ({pair}): {cons}",
+                    "why_timing_insufficient": f"Mechanism: {mech} Because the drugs interact systemically in the body rather than only in the stomach, taking them at different times of day does not eliminate the risk.",
+                    "patient_factors": " ".join(extra_risk) if extra_risk else "Review against your complete medical profile and current symptoms.",
+                    "management_options": "Discuss with your prescriber whether both medicines are necessary, whether a therapeutic alternative is appropriate, or whether closer laboratory/clinical monitoring is needed. Do not stop prescribed therapy on your own.",
+                    "monitoring": "Monitor for bleeding (bruising, dark stools, nosebleeds), unusual fatigue, or new symptoms; check relevant lab values (e.g., INR/CBC/renal panel) as directed by your clinician.",
+                    "questions_for_doctor": [
+                        f"Is it clinically necessary to continue both {pair} together?",
+                        "Should any lab monitoring or gastroprotective/alternative option be considered?",
+                    ],
+                    "evidence": evid,
+                })
+            elif cls == "MONITORING_REQUIRED":
+                recs.append({
+                    "pair": pair,
+                    "severity": sev,
+                    "urgency": "Routine Clinical Supervision",
+                    "summary": f"Monitoring-required interaction ({pair}): {cons}",
+                    "why_timing_insufficient": "Can often be used together under medical supervision with appropriate monitoring.",
+                    "management_options": inter.get("management") or "Follow prescribed schedule and discuss monitoring requirements at your next visit.",
+                    "monitoring": "Track symptom changes and adhere to any ordered blood pressure, blood glucose, or lab checks.",
+                    "questions_for_doctor": [f"What specific signs or lab tests should be monitored while taking {pair}?"],
+                    "evidence": evid,
+                })
+            elif cls == "TIME_RESOLVABLE":
+                recs.append({
+                    "pair": pair,
+                    "severity": sev,
+                    "urgency": "Resolved via Timing Adjustment",
+                    "summary": f"Time-resolvable interaction ({pair}): separated by at least {inter.get('min_separation_hours')} hour(s).",
+                    "why_timing_insufficient": f"Co-administration impairs absorption ({mech}); spacing doses preserves effectiveness.",
+                    "management_options": inter.get("management"),
+                    "monitoring": "Follow the adjusted clock times consistently.",
+                    "questions_for_doctor": [],
+                    "evidence": evid,
+                })
+
+        for inf in infeasible:
+            recs.append({
+                "pair": "Regimen Constraint Conflict",
+                "severity": "High",
+                "urgency": "Schedule Review Required",
+                "summary": inf,
+                "why_timing_insufficient": "Multiple mandatory separation or frequency intervals cannot all be satisfied simultaneously within a 24-hour routine.",
+                "management_options": "Ask your pharmacist or prescriber to simplify dosing frequency or confirm acceptable spacing.",
+                "monitoring": "Do not alter prescribed doses without clinician confirmation.",
+                "questions_for_doctor": ["Can any twice-daily or interacting medication be adjusted to a compatible schedule?"],
+                "evidence": "Constraint-Based Schedule Solver",
+            })
+
+        # Note: Routine missing frequency/strength is handled via Inline Completion in the UI,
+        # so reserve recommendation cards here for genuine RxNorm identity ambiguity or interaction risks.
+        for unres in unresolved:
+            u_low = str(unres).lower()
+            if "missing prescribed frequency" in u_low or "needs its prescribed frequency" in u_low:
+                continue
+            recs.append({
+                "pair": "Medicine Identity Verification",
+                "severity": "Unknown",
+                "urgency": "Confirm Identity",
+                "summary": unres,
+                "why_timing_insufficient": "An unmapped or ambiguous medicine name limits automated interaction checking.",
+                "management_options": "Select the matching verified generic medicine in Tab 1 or Tab 2 so DoseWeave can verify interactions.",
+                "monitoring": "Check packaging or prescription label to confirm the active ingredient.",
+                "questions_for_doctor": [],
+                "evidence": "RxNorm Identity Verification",
+            })
+
+        return recs
+
+
 # Singleton instance
 recommendation_service = RecommendationService()

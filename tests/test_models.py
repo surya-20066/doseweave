@@ -31,8 +31,11 @@ class TestModels(unittest.TestCase):
         inter = interaction_service.analyze_all(meds, foods, patient["conditions"], [])
         pred = risk_predictor.predict_risk(patient, meds, foods, symptoms, inter)
 
+        from services.emergency_service import emergency_service
+        emerg = emergency_service.evaluate_emergency(symptoms)
+
         self.assertEqual(pred["risk_level"], "HIGH RISK")
-        self.assertTrue(pred["is_emergency"])
+        self.assertTrue(emerg["is_emergency"])
         self.assertGreaterEqual(pred["risk_score"], 66.0)
 
 if __name__ == "__main__":

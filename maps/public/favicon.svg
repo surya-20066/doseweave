@@ -1,0 +1,23 @@
+<svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <style>
+    .dw-main { fill: #0f172a; }
+    .dw-hi { fill: #64748b; }
+    @media (prefers-color-scheme: dark) {
+      .dw-main { fill: #f8fafc; }
+      .dw-hi { fill: #94a3b8; }
+    }
+  </style>
+  <path
+    class="dw-main"
+    d="M8 14.5H36.5C49.5 14.5 56 20.8 56 30.2C56 36.8 52.4 42.1 45.8 45.8L20.5 53.5L26.2 44.8L41.8 39.8C45.8 38.2 47.8 34.7 47.8 30.4C47.8 25.1 43.9 22 36.2 22H14.5L8 14.5Z"
+  />
+  <path
+    class="dw-hi"
+    d="M14.5 24.5H27.5L23.5 31.2H20.2V42.4L14.5 51.2V24.5Z"
+  />
+  <path
+    class="dw-hi"
+    fill-opacity="0.72"
+    d="M27.8 34.8L52.2 21.8C54.6 24.2 55.9 27.1 55.9 30.5L24.2 48.2L27.8 34.8Z"
+  />
+</svg>

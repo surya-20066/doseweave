@@ -1,0 +1,252 @@
+"""
+DoseWeave AI - Autonomous Medication Scheduling & Intelligent Resolution Tests
+Covers all scenarios in the autonomous scheduling specification:
+- Complete single medicine & Omeprazole with confirmed frequency
+- Frequency stored in prescribed_dosage/instructions recovered cleanly without invention
+- Genuinely missing frequency -> no fabricated timing (no 7:30 AM!) + inline completion needed
+- Multi-medicine with & without timing separation constraints
+- Moderate & time-resolvable vs Contraindicated interactions
+- Inline medication update -> automatic regeneration -> reminder generation
+"""
+
+import os
+import sys
+import time
+import json
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from database.database import (
+    init_db,
+    create_user,
+    create_patient,
+    add_medication,
+    update_medication,
+    get_patient_medications,
+    create_or_update_schedule,
+    get_scheduled_doses,
+    get_due_notifications,
+)
+from services.scheduling_engine import (
+    scheduling_engine,
+    OUTCOME_FULLY_SCHEDULABLE,
+    OUTCOME_SCHEDULABLE_WITH_ADJUSTMENTS,
+    OUTCOME_CLINICAL_REVIEW_REQUIRED,
+    OUTCOME_INSUFFICIENT_INFORMATION,
+)
+from services.recommendation_service import recommendation_service
+
+
+class TestAutonomousSchedulingUpgrade(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        init_db(force=True)
+
+    def _patient(self, **kw):
+        p = {
+            "id": 999,
+            "name": "Scheduling Patient",
+            "age": 48,
+            "wakeup_time": "07:00",
+            "bedtime": "22:00",
+            "breakfast_time": "08:00",
+            "lunch_time": "13:00",
+            "dinner_time": "20:00",
+        }
+        p.update(kw)
+        return p
+
+    def test_01_omeprazole_confirmed_frequency_optimizes_without_referral(self):
+        meds = [{
+            "id": 1,
+            "medicine_name": "Omeprazole",
+            "generic_name": "Omeprazole",
+            "strength": "20 mg",
+            "prescribed_dosage": "20 mg capsule",
+            "frequency": "Once daily",
+            "food_timing": "Independent",
+        }]
+        res = scheduling_engine.generate_schedule(self._patient(), meds)
+        self.assertEqual(res["outcome"], OUTCOME_FULLY_SCHEDULABLE)
+        self.assertTrue(res["auto_activate_allowed"])
+        self.assertEqual(len(res["scheduled_doses"]), 1)
+        dose = res["scheduled_doses"][0]
+        self.assertEqual(dose["scheduled_time"], "07:30")
+        self.assertIn("Before breakfast", dose["meal_relation"])
+        self.assertIn("optimized using your confirmed prescription", res["optimization_summary"])
+        self.assertEqual(res["medications_needing_info"], [])
+
+        recs = recommendation_service.generate_scheduling_recommendations(res, self._patient(), meds)
+        self.assertEqual(recs, [])  # No generic doctor/pharmacist referral!
+
+    def test_02_frequency_recovered_from_patient_dosage_text(self):
+        meds = [{
+            "id": 2,
+            "medicine_name": "Omeprazole",
+            "generic_name": "Omeprazole",
+            "strength": "20 mg",
+            "prescribed_dosage": "20 mg once daily before breakfast",
+            "frequency": "",
+        }]
+        res = scheduling_engine.generate_schedule(self._patient(), meds)
+        self.assertEqual(res["outcome"], OUTCOME_FULLY_SCHEDULABLE)
+        self.assertTrue(res["auto_activate_allowed"])
+        self.assertEqual(res["scheduled_doses"][0]["scheduled_time"], "07:30")
+
+    def test_03_indian_prescription_frequency_notation(self):
+        meds = [{
+            "id": 3,
+            "medicine_name": "Metformin",
+            "generic_name": "Metformin",
+            "strength": "500 mg",
+            "prescribed_dosage": "1 tablet",
+            "frequency": "1-0-1",
+            "food_timing": "With Food",
+        }]
+        res = scheduling_engine.generate_schedule(self._patient(), meds)
+        self.assertEqual(res["outcome"], OUTCOME_FULLY_SCHEDULABLE)
+        self.assertEqual(len(res["scheduled_doses"]), 2)
+
+    def test_04_missing_frequency_does_not_fabricate_730am(self):
+        meds = [{
+            "id": 4,
+            "medicine_name": "Omeprazole",
+            "generic_name": "Omeprazole Magnesium",
+            "strength": "",
+            "prescribed_dosage": "",
+            "frequency": "",
+        }]
+        res = scheduling_engine.generate_schedule(self._patient(), meds)
+        self.assertEqual(res["outcome"], OUTCOME_INSUFFICIENT_INFORMATION)
+        self.assertFalse(res["auto_activate_allowed"])
+        # Critical fix: never fabricate 07:30 AM when frequency is missing
+        self.assertEqual(res["scheduled_doses"], [])
+        self.assertEqual(len(res["medications_needing_info"]), 1)
+        self.assertIn("frequency", res["medications_needing_info"][0]["missing_fields"])
+        # No generic doctor referral generated by recommendation engine for routine missing frequency
+        recs = recommendation_service.generate_scheduling_recommendations(res, self._patient(), meds)
+        self.assertFalse(any("Step 1" in r.get("management_options", "") for r in recs))
+
+    def test_05_moderate_interaction_allows_scheduling_with_monitoring(self):
+        meds = [
+            {"id": 5, "medicine_name": "Metformin", "generic_name": "Metformin", "prescribed_dosage": "500 mg", "frequency": "Twice daily"},
+            {"id": 6, "medicine_name": "Lisinopril", "generic_name": "Lisinopril", "prescribed_dosage": "10 mg", "frequency": "Once daily"},
+        ]
+        interactions = {
+            "drug_drug": [{
+                "drug1": "Metformin",
+                "drug2": "Lisinopril",
+                "severity": "Moderate",
+                "description": "ACE inhibitors may enhance hypoglycemic sensitivity in some diabetic patients; monitor blood glucose.",
+                "source": "DDInter 2.0",
+            }]
+        }
+        res = scheduling_engine.generate_schedule(self._patient(), meds, interaction_data=interactions)
+        self.assertEqual(res["outcome"], OUTCOME_FULLY_SCHEDULABLE)
+        self.assertTrue(res["auto_activate_allowed"])
+        self.assertEqual(len(res["scheduled_doses"]), 3)
+
+    def test_06_serious_time_resolvable_interaction_resolved(self):
+        meds = [
+            {"id": 7, "medicine_name": "Ciprofloxacin", "generic_name": "Ciprofloxacin", "prescribed_dosage": "500 mg", "frequency": "Twice daily"},
+            {"id": 8, "medicine_name": "Calcium Carbonate", "generic_name": "Calcium Carbonate", "prescribed_dosage": "500 mg", "frequency": "Once daily"},
+        ]
+        res = scheduling_engine.generate_schedule(self._patient(), meds)
+        self.assertEqual(res["outcome"], OUTCOME_SCHEDULABLE_WITH_ADJUSTMENTS)
+        self.assertTrue(res["auto_activate_allowed"])
+        self.assertGreater(len(res["applied_timing_constraints"]), 0)
+
+    def test_07_contraindicated_remains_blocked(self):
+        meds = [
+            {"id": 9, "medicine_name": "Sildenafil", "generic_name": "Sildenafil", "prescribed_dosage": "50 mg", "frequency": "Once daily"},
+            {"id": 10, "medicine_name": "Nitroglycerin", "generic_name": "Nitroglycerin", "prescribed_dosage": "0.4 mg", "frequency": "Once daily"},
+        ]
+        res = scheduling_engine.generate_schedule(self._patient(), meds)
+        self.assertEqual(res["outcome"], OUTCOME_CLINICAL_REVIEW_REQUIRED)
+        self.assertFalse(res["auto_activate_allowed"])
+
+    def test_08_missing_routine_anchors_handled_cleanly(self):
+        patient_sparse = {"name": "Sparse Routine"}
+        meds = [{"medicine_name": "Omeprazole", "generic_name": "Omeprazole", "prescribed_dosage": "20 mg", "frequency": "Once daily"}]
+        res = scheduling_engine.generate_schedule(patient_sparse, meds)
+        self.assertEqual(res["outcome"], OUTCOME_FULLY_SCHEDULABLE)
+        self.assertEqual(len(res["scheduled_doses"]), 1)
+
+    def test_09_inline_correction_regenerates_and_generates_reminders(self):
+        ts = int(time.time() * 1000)
+        ok, _, uid = create_user("Inline Flow", f"inline_{ts}@example.com", "Pass#123456")
+        self.assertTrue(ok)
+        pid = create_patient(uid, "Inline Patient", 45, "Male", 72.0, 174.0, "B+")
+        mid = add_medication(pid, {
+            "medicine_name": "Omeprazole",
+            "generic_name": "Omeprazole",
+            "strength": "",
+            "prescribed_dosage": "",
+            "actual_dosage": "",
+            "frequency": "",
+            "med_status": "draft",
+        })
+        meds_before = get_patient_medications(pid)
+        res_before = scheduling_engine.generate_schedule(self._patient(id=pid), meds_before)
+        self.assertEqual(res_before["outcome"], OUTCOME_INSUFFICIENT_INFORMATION)
+        self.assertEqual(res_before["scheduled_doses"], [])
+
+        # Inline completion saves frequency & dose -> confirms record -> regenerates schedule
+        self.assertTrue(update_medication(mid, {
+            "frequency": "Once daily",
+            "strength": "20 mg",
+            "prescribed_dosage": "20 mg",
+            "actual_dosage": "20 mg",
+            "med_status": "confirmed",
+        }))
+        meds_after = get_patient_medications(pid)
+        self.assertEqual(meds_after[0]["med_status"], "confirmed")
+        res_after = scheduling_engine.generate_schedule(self._patient(id=pid), meds_after)
+        self.assertEqual(res_after["outcome"], OUTCOME_FULLY_SCHEDULABLE)
+        self.assertTrue(res_after["auto_activate_allowed"])
+        self.assertEqual(res_after["scheduled_doses"][0]["scheduled_time"], "07:30")
+
+        # Confirm schedule -> creates dated doses and pending reminders
+        sched_id = create_or_update_schedule(
+            patient_id=pid,
+            user_id=uid,
+            schedule_name=res_after["schedule_name"],
+            status="active",
+            schedule_data_json=json.dumps(res_after),
+            conflict_warnings_json="[]",
+            doses=res_after["scheduled_doses"],
+            horizon_days=3,
+            base_date="2026-12-01",
+        )
+        doses = get_scheduled_doses(schedule_id=sched_id, date_str="2026-12-01")
+        self.assertEqual(len(doses), 1)
+        due = get_due_notifications(now_utc_iso="2026-12-01T08:00:00Z")
+        self.assertTrue(any(n["user_id"] == uid for n in due))
+
+    def test_numeric_frequency_and_verified_identity_filtering(self):
+        # Numeric frequencies like "1", "2", "3", "4" should be recognized without re-prompting
+        self.assertEqual(scheduling_engine.normalize_frequency("1"), (1, ["morning"], None))
+        self.assertEqual(scheduling_engine.normalize_frequency("2"), (2, ["morning", "evening"], 10))
+        self.assertEqual(scheduling_engine.normalize_frequency("1/day"), (1, ["morning"], None))
+
+        meds_numeric = [
+            {"id": 101, "medicine_name": "Ibuprofen", "generic_name": "ibuprofen", "strength": "500mg", "prescribed_dosage": "1", "frequency": "1", "food_timing": "With Food", "rxcui": "5640"},
+            {"id": 102, "medicine_name": "Naproxen", "generic_name": "naproxen", "strength": "500mg", "prescribed_dosage": "1", "frequency": "1", "food_timing": "With Food", "rxcui": "7258"},
+        ]
+        res_num = scheduling_engine.generate_schedule(self._patient(), meds_numeric)
+        self.assertEqual(res_num["medications_needing_info"], [])
+        self.assertEqual(len(res_num["scheduled_doses"]), 2)
+
+        # Verified medicine with missing frequency must NOT emit a "Medicine Identity Verification" recommendation
+        meds_missing_freq = [
+            {"id": 103, "medicine_name": "Ibuprofen", "generic_name": "ibuprofen", "strength": "500mg", "prescribed_dosage": "1", "frequency": "", "rxcui": "5640"},
+        ]
+        res_missing = scheduling_engine.generate_schedule(self._patient(), meds_missing_freq)
+        self.assertEqual(len(res_missing["medications_needing_info"]), 1)
+        recs = recommendation_service.generate_scheduling_recommendations(res_missing, self._patient(), meds_missing_freq, [])
+        self.assertFalse(any(r.get("pair") == "Medicine Identity Verification" for r in recs))
+
+
+if __name__ == "__main__":
+    unittest.main()

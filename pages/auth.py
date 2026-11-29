@@ -60,8 +60,8 @@ def render_auth_page():
                 """, unsafe_allow_html=True)
 
                 with st.form("login_form"):
-                    email = st.text_input("Email address", placeholder="name@example.com", value="demo@doseweave.ai")
-                    password = st.text_input("Password", type="password", placeholder="Enter your password", value="password123")
+                    email = st.text_input("Email address", placeholder="name@example.com")
+                    password = st.text_input("Password", type="password", placeholder="Enter your password")
                     st.markdown("<div style='margin-top: 0.5rem;'></div>", unsafe_allow_html=True)
                     submit_login = st.form_submit_button("LOG IN", use_container_width=True, type="primary")
 
@@ -70,7 +70,9 @@ def render_auth_page():
                         st.error("Please provide both email and password.")
                     else:
                         user = verify_user(email.strip(), password)
-                        if user:
+                        if isinstance(user, dict) and user.get("error") == "ACCOUNT_SUSPENDED":
+                            st.error(user.get("message", "This account is suspended. Contact an administrator."))
+                        elif user:
                             st.session_state.user = user
                             st.session_state.user_id = user["user_id"]
                             st.session_state.current_page = "process"
@@ -79,21 +81,6 @@ def render_auth_page():
                             st.rerun()
                         else:
                             st.error("Invalid email or password. Please check credentials or create an account.")
-
-                # Quick demo credentials
-                st.markdown("""
-                    <div style="background: linear-gradient(135deg, #F0F7FF 0%, #EEF2FF 100%); border: 1px solid #BFDBFE; border-radius: 12px; padding: 0.85rem 1rem; margin-top: 1.25rem;">
-                        <div style="font-size: 0.74rem; font-weight: 800; color: #2563EB; text-transform: uppercase; letter-spacing: 0.06em; margin-bottom: 0.35rem; display: flex; align-items: center; justify-content: center; gap: 6px;">
-                            <span>🔑</span> Quick Demo Access Credentials
-                        </div>
-                        <div style="font-size: 0.82rem; color: #334155; margin-bottom: 0.35rem; text-align: center;">
-                            <strong>Patient Portal:</strong> <code style="background: #FFFFFF; border: 1px solid #CBD5E1; padding: 2px 7px; border-radius: 6px; font-weight: 700; color: #1E40AF;">demo@doseweave.ai</code> / <code style="background: #FFFFFF; border: 1px solid #CBD5E1; padding: 2px 7px; border-radius: 6px; font-weight: 700; color: #1E40AF;">password123</code>
-                        </div>
-                        <div style="font-size: 0.82rem; color: #334155; text-align: center;">
-                            <strong>Admin Portal:</strong> <code style="background: #FFFFFF; border: 1px solid #CBD5E1; padding: 2px 7px; border-radius: 6px; font-weight: 700; color: #047857;">admin@doseweave.ai</code> / <code style="background: #FFFFFF; border: 1px solid #CBD5E1; padding: 2px 7px; border-radius: 6px; font-weight: 700; color: #047857;">admin123</code>
-                        </div>
-                    </div>
-                """, unsafe_allow_html=True)
 
                 st.markdown("<div style='margin-top: 1rem;'></div>", unsafe_allow_html=True)
                 c_sw1, c_sw2 = st.columns([1.3, 1])

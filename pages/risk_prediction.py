@@ -1,33 +1,103 @@
 """
-DoseWeave - Machine Learning Risk Prediction Page (Step 2 of 4)
-Automatically loads saved patient data from SQLite and performs real-time
-clinical risk analysis using the trained machine learning pipeline.
-Features compact data summary cards, centered trigger button, verified ML results,
-dynamic Explainable AI factor attribution, and collapsed detail accordions.
+DoseWeave - Clinical Risk Prediction & Detailed Clinical Analysis (Step 2 of 4)
+Integrates:
+- Independent Clinical Verification Engine (RxNorm, DDInter 2.0, DailyMed, SIDER, FAERS)
+- Non-circular Experimental ML Model (explicitly labeled)
+- Intelligent Symptom Assessment
+- Clean 6-section Detailed Clinical Analysis with inline evidence & unresolved flags
+- Automatic reassessment when patient data changes (without repeated rerun inference)
 """
 
+import html as html_lib
 import streamlit as st
 from database.database import (
-    get_patient_by_user, get_patient_medications, get_patient_foods,
-    get_patient_symptoms, save_risk_assessment, get_patient_bundle,
-    get_assessment_history
+    save_risk_assessment,
+    get_patient_bundle,
+    get_assessment_history,
 )
-from services.interaction_service import interaction_service
-from services.recommendation_service import recommendation_service
-from services.emergency_service import emergency_service
-from models.predict import risk_predictor
+from services.clinical_verification_service import clinical_verification_service
+from services.clinical_knowledge_service import clinical_knowledge_service
+from services.gemini_service import gemini_service
 from components.header import render_header
-from components.risk_gauge import render_risk_gauge
 from components.emergency_alert import render_emergency_alert
 
+
+def _concern_badge_style(concern: str) -> str:
+    c = (concern or "").lower()
+    if "critical" in c:
+        return "background:#FEE2E2;color:#991B1B;border:1px solid #FCA5A5;"
+    if "high" in c:
+        return "background:#FFEDD5;color:#9A3412;border:1px solid #FDBA74;"
+    if "moderate" in c:
+        return "background:#FEF3C7;color:#92400E;border:1px solid #FCD34D;"
+    if "insufficient" in c:
+        return "background:#F1F5F9;color:#475569;border:1px solid #CBD5E1;"
+    return "background:#DCFCE7;color:#166534;border:1px solid #86EFAC;"
+
+
+def _execute_and_save_assessment(patient_id: int, patient: dict, medications: list, foods: list, symptoms: list) -> dict:
+    """Runs full clinical verification + ML prediction and persists full structured snapshot to SQLite."""
+    assessment = clinical_verification_service.run_full_clinical_assessment(
+        patient=patient,
+        medications=medications,
+        foods=foods,
+        symptoms=symptoms,
+    )
+    ml = assessment["ml_prediction"]
+    dca = assessment["detailed_clinical_analysis"]
+    ds_meta = clinical_knowledge_service.get_dataset_metadata()
+
+    concern = assessment["overall_concern"]
+    if "Critical" in concern or "High" in concern:
+        compat_level = "HIGH RISK"
+    elif "Moderate" in concern:
+        compat_level = "MODERATE RISK"
+    else:
+        compat_level = "LOW RISK"
+
+    inter_summary = assessment["interaction_summary"]
+    all_alerts = (
+        inter_summary.get("drug_drug", [])
+        + inter_summary.get("drug_food", [])
+        + inter_summary.get("contraindications", [])
+        + inter_summary.get("allergies", [])
+    )
+
+    save_risk_assessment(
+        patient_id=patient_id,
+        risk_level=compat_level,
+        risk_score=ml.get("risk_score"),
+        model_confidence=ml.get("model_confidence"),
+        top_factors=ml.get("top_contributing_factors", []),
+        raw_features=ml.get("raw_features", {}),
+        emergency_flag=1 if assessment["emergency_assessment"]["is_emergency"] else 0,
+        interactions=all_alerts,
+        recommendations=assessment["recommendations"],
+        model_version=ml.get("model_version", "2.0.0-noncircular"),
+        dataset_versions=ds_meta.get("datasets", {}),
+        clinical_analysis=dca,
+        patient_snapshot={
+            "patient": patient,
+            "medications": medications,
+            "foods": foods,
+            "symptoms": symptoms,
+        },
+        evidence=dca.get("N_clinical_evidence_and_sources", {}).get("medicine_provenance", []),
+        unresolved=dca.get("O_unresolved_information", []),
+        overall_concern=concern,
+        completeness_pct=assessment["completeness_pct"],
+    )
+    return assessment
+
+
 def render_risk_prediction():
+    import pandas as pd
     user_id = st.session_state.get("user_id", 1)
-    
-    # Fast reliable bundle retrieval ensuring all lists are non-None
+
     bundle = st.session_state.get("patient_bundle")
     if (
-        not bundle 
-        or not bundle.get("patient") 
+        not bundle
+        or not bundle.get("patient")
         or bundle.get("patient", {}).get("user_id") != user_id
         or st.session_state.get("patient_dirty", False)
     ):
@@ -38,16 +108,15 @@ def render_risk_prediction():
     patient = bundle.get("patient")
     st.session_state.current_patient = patient
 
-    # 1. Page Header & Workflow Status
     render_header(
-        title="ANALYSE THE RISK",
-        subtitle="Step 2 of 4: Use the trained machine learning model to analyse medication-related risk",
+        title="CLINICAL RISK & DETAILED ANALYSIS",
+        subtitle="Step 2 of 4: Evidence-based clinical verification, symptom triage, and comprehensive clinical report",
         breadcrumb="DoseWeave > Process",
-        active_step=2
+        active_step=2,
     )
 
     if not patient:
-        st.warning("⚠️ No patient profile found. Please complete Step 1 (Patient Information) first.")
+        st.warning("No patient profile found. Please complete Step 1 (Patient Information) first.")
         if st.button("← Go to Patient Information", type="primary"):
             st.session_state.current_page = "patient_info"
             st.session_state.process_step = 1
@@ -58,403 +127,378 @@ def render_risk_prediction():
     medications = [m for m in (bundle.get("medications") or []) if m]
     foods = [f for f in (bundle.get("foods") or []) if f]
     symptoms = [s for s in (bundle.get("symptoms") or []) if s]
+    history = bundle.get("history") or get_assessment_history(patient_id) or []
 
-    # 2. Compact Automatically Retrieved Patient Data Summary
-    st.markdown("### 📋 Automatically Retrieved Patient Data")
-    st.caption("Loaded directly from your encrypted SQLite database record.")
-
+    # Compact Patient Data Strip
     sc1, sc2, sc3, sc4 = st.columns(4)
-
-    # Card 1: Patient
     with sc1:
         st.markdown(f"""
-            <div class="clean-card" style="padding: 1.1rem !important; min-height: 110px;">
-                <div style="font-size: 0.72rem; font-weight: 800; color: #64748B; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 0.25rem;">PATIENT</div>
-                <div style="font-size: 1.05rem; font-weight: 700; color: #0F172A; line-height: 1.3;">{patient['name']}</div>
-                <div style="font-size: 0.8rem; color: #64748B; margin-top: 0.25rem;">{patient['age']}y • {patient['gender']} • {patient.get('blood_group') or 'N/A'}</div>
+            <div class="clean-card" style="padding:1rem !important; min-height:100px;">
+                <div style="font-size:0.72rem;font-weight:800;color:#64748B;text-transform:uppercase;">PATIENT</div>
+                <div style="font-size:1rem;font-weight:700;color:#0F172A;">{html_lib.escape(str(patient.get('name', '')))}</div>
+                <div style="font-size:0.8rem;color:#64748B;">{patient.get('age')}y • {html_lib.escape(str(patient.get('gender')))} • {html_lib.escape(str(patient.get('blood_group') or 'Unknown'))}</div>
             </div>
         """, unsafe_allow_html=True)
-
-    # Card 2: Medications (Empty-state aware)
     with sc2:
-        if len(medications) == 0:
-            med_count_display = "0 Medications"
-            med_detail_display = "No medications added"
-            med_detail_color = "#94A3B8"
-        else:
-            med_count_display = f"{len(medications)} Active {'Medication' if len(medications) == 1 else 'Medications'}"
-            med_names = [m.get("medicine_name", "") for m in medications[:2]]
-            med_detail_display = ", ".join(med_names) + ("..." if len(medications) > 2 else "")
-            med_detail_color = "#475569"
-
+        med_names = ", ".join([m.get("medicine_name", "") for m in medications[:2]]) or "None logged"
         st.markdown(f"""
-            <div class="clean-card" style="padding: 1.1rem !important; min-height: 110px;">
-                <div style="font-size: 0.72rem; font-weight: 800; color: #64748B; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 0.25rem;">MEDICATIONS</div>
-                <div style="font-size: 1.05rem; font-weight: 700; color: #0F172A; line-height: 1.3;">{med_count_display}</div>
-                <div style="font-size: 0.8rem; color: {med_detail_color}; margin-top: 0.25rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{med_detail_display}</div>
+            <div class="clean-card" style="padding:1rem !important; min-height:100px;">
+                <div style="font-size:0.72rem;font-weight:800;color:#64748B;text-transform:uppercase;">MEDICATIONS</div>
+                <div style="font-size:1rem;font-weight:700;color:#0F172A;">{len(medications)} Active</div>
+                <div style="font-size:0.8rem;color:#64748B;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{html_lib.escape(med_names)}</div>
             </div>
         """, unsafe_allow_html=True)
-
-    # Card 3: Food & Diet (Empty-state aware)
     with sc3:
-        if len(foods) == 0:
-            food_count_display = "0 Food Entries"
-            food_detail_display = "No food information available"
-            food_detail_color = "#94A3B8"
-        else:
-            food_count_display = f"{len(foods)} Logged {'Item' if len(foods) == 1 else 'Items'}"
-            food_names = [f.get("food_name", "") for f in foods[:2]]
-            food_detail_display = ", ".join(food_names) + ("..." if len(foods) > 2 else "")
-            food_detail_color = "#475569"
-
+        food_names = ", ".join([f.get("food_name", "") for f in foods[:2]]) or "None logged"
         st.markdown(f"""
-            <div class="clean-card" style="padding: 1.1rem !important; min-height: 110px;">
-                <div style="font-size: 0.72rem; font-weight: 800; color: #64748B; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 0.25rem;">FOOD & DIET</div>
-                <div style="font-size: 1.05rem; font-weight: 700; color: #0F172A; line-height: 1.3;">{food_count_display}</div>
-                <div style="font-size: 0.8rem; color: {food_detail_color}; margin-top: 0.25rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{food_detail_display}</div>
+            <div class="clean-card" style="padding:1rem !important; min-height:100px;">
+                <div style="font-size:0.72rem;font-weight:800;color:#64748B;text-transform:uppercase;">FOOD & LIFESTYLE</div>
+                <div style="font-size:1rem;font-weight:700;color:#0F172A;">{len(foods)} Logged</div>
+                <div style="font-size:0.8rem;color:#64748B;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{html_lib.escape(food_names)}</div>
             </div>
         """, unsafe_allow_html=True)
-
-    # Card 4: Symptoms (Empty-state aware)
     with sc4:
-        if len(symptoms) == 0:
-            sym_count_display = "0 Symptoms"
-            sym_detail_display = "No symptoms reported"
-            sym_detail_color = "#94A3B8"
-        else:
-            sym_count_display = f"{len(symptoms)} Reported {'Symptom' if len(symptoms) == 1 else 'Symptoms'}"
-            sym_names = [s.get("symptom_name", "") for s in symptoms[:2]]
-            sym_detail_display = ", ".join(sym_names) + ("..." if len(symptoms) > 2 else "")
-            sym_detail_color = "#475569"
-
+        sym_names = ", ".join([s.get("symptom_name", "") for s in symptoms[:2]]) or "None reported"
         st.markdown(f"""
-            <div class="clean-card" style="padding: 1.1rem !important; min-height: 110px;">
-                <div style="font-size: 0.72rem; font-weight: 800; color: #64748B; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 0.25rem;">SYMPTOMS</div>
-                <div style="font-size: 1.05rem; font-weight: 700; color: #0F172A; line-height: 1.3;">{sym_count_display}</div>
-                <div style="font-size: 0.8rem; color: {sym_detail_color}; margin-top: 0.25rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{sym_detail_display}</div>
+            <div class="clean-card" style="padding:1rem !important; min-height:100px;">
+                <div style="font-size:0.72rem;font-weight:800;color:#64748B;text-transform:uppercase;">SYMPTOMS</div>
+                <div style="font-size:1rem;font-weight:700;color:#0F172A;">{len(symptoms)} Reported</div>
+                <div style="font-size:0.8rem;color:#64748B;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{html_lib.escape(sym_names)}</div>
             </div>
         """, unsafe_allow_html=True)
 
-    st.markdown("<div style='margin-top: 1.75rem;'></div>", unsafe_allow_html=True)
+    st.markdown("<div style='margin-top:0.9rem;'></div>", unsafe_allow_html=True)
 
-    # 3. Trigger Actions: Run ML Analysis OR Proceed to Recommendations Directly
-    b_col1, b_col2, b_col3 = st.columns([1, 1.8, 1])
-    with b_col2:
-        btn_c1, btn_c2 = st.columns([1.25, 1])
-        with btn_c1:
-            run_pred_btn = st.button("⚡ ANALYSE MY RISK", key="run_ml_btn", type="primary", use_container_width=True)
-        with btn_c2:
-            if st.button("AI REMINDERS →", key="skip_to_recs_btn", type="secondary", use_container_width=True):
-                st.session_state.process_step = 3
-                st.session_state.current_page = "process"
-                st.rerun()
-
-        st.markdown(
-            "<div style='text-align: center; font-size: 0.82rem; color: #64748B; margin-top: 0.45rem; line-height: 1.35;'>"
-            "Analyse with the trained machine learning model, or proceed directly to AI Reminder System."
-            "</div>",
-            unsafe_allow_html=True
-        )
-
-    # 4. Results Gating: Execute Prediction ONLY on Button Click or Preserve Active Session
-    if run_pred_btn:
-        interaction_data = interaction_service.analyze_all(
-            medications=medications,
-            foods=foods,
-            conditions=patient.get("conditions", []),
-            allergies=patient.get("allergies", [])
-        )
-        emergency_data = emergency_service.evaluate_emergency(symptoms)
-
-        with st.spinner("Analyzing patient pharmacological markers and calculating model probabilities..."):
-            pred = risk_predictor.predict_risk(
-                patient=patient,
-                medications=medications,
-                foods=foods,
-                symptoms=symptoms,
-                interaction_data=interaction_data
-            )
-            recs = recommendation_service.generate_recommendations(
-                risk_level=pred["risk_level"],
-                risk_score=pred["risk_score"],
-                patient=patient,
-                medications=medications,
-                foods=foods,
-                symptoms=symptoms,
-                interaction_data=interaction_data,
-                is_emergency=pred["is_emergency"]
-            )
-            st.session_state.last_prediction = pred
-            st.session_state.last_recommendations = recs
-            st.session_state.last_interaction_data = interaction_data
-            st.session_state.risk_analyzed = True
-
-            # Save risk assessment record into SQLite database
-            all_alerts = interaction_data.get("drug_drug", []) + interaction_data.get("drug_food", [])
-            save_risk_assessment(
-                patient_id=patient_id,
-                risk_level=pred["risk_level"],
-                risk_score=pred["risk_score"],
-                model_confidence=pred["model_confidence"],
-                top_factors=pred["top_contributing_factors"],
-                raw_features=pred["raw_features"],
-                emergency_flag=1 if pred["is_emergency"] else 0,
-                interactions=all_alerts,
-                recommendations=recs
-            )
-            st.session_state.assessment_dirty = True
-            if "patient_bundle" in st.session_state and st.session_state["patient_bundle"]:
-                st.session_state["patient_bundle"]["history"] = get_assessment_history(patient_id) or []
-
-    # If the user has not analyzed yet in this session, provide a helpful prompt and direct link to Step 3
-    if not st.session_state.get("risk_analyzed", False) or "last_prediction" not in st.session_state:
-        st.markdown("""
-            <div style="background: #F8FAFC; border: 1px dashed #CBD5E1; border-radius: 12px; padding: 1.5rem; text-align: center; margin-top: 1.5rem;">
-                <div style="font-size: 1rem; font-weight: 700; color: #334155; margin-bottom: 0.35rem;">
-                    Ready for Clinical Decision Support
-                </div>
-                <div style="font-size: 0.86rem; color: #64748B; max-width: 540px; margin: 0 auto 1.25rem auto; line-height: 1.5;">
-                    Click <strong>'⚡ ANALYSE MY RISK'</strong> above to calculate ML probabilities, or continue directly to the AI Recommendation System.
-                </div>
-            </div>
-        """, unsafe_allow_html=True)
-        st.markdown("<div style='margin-top: 1rem;'></div>", unsafe_allow_html=True)
-        c_nav1, c_nav2, c_nav3 = st.columns([1, 1.8, 1])
-        with c_nav2:
-            if st.button("CONTINUE TO AI REMINDER SYSTEM →", key="unassessed_continue_btn", type="primary", use_container_width=True):
-                st.session_state.process_step = 3
-                st.session_state.current_page = "process"
-                st.rerun()
-        return
-
-    pred = st.session_state.get("last_prediction")
-
-    # 5. Analysis Complete Banner
-    st.markdown("""
-        <div style="background: #ECFDF5; border: 1px solid #A7F3D0; border-radius: 12px; padding: 0.85rem 1.25rem; margin: 1.75rem 0 1.25rem 0; display: flex; align-items: center; justify-content: center; gap: 8px;">
-            <span style="color: #059669; font-weight: 800; font-size: 1.02rem;">✓ ANALYSIS COMPLETE</span>
-            <span style="color: #065F46; font-size: 0.85rem;">— Machine learning inference finished successfully using trained risk model</span>
-        </div>
-    """, unsafe_allow_html=True)
-
-    # Emergency safety check
-    if pred.get("is_emergency"):
-        render_emergency_alert(pred.get("emergency_symptoms", []))
-
-    # 6. Clinical Safety Score & Model Inference Results
-    st.markdown("""
-        <div style="margin-top: 1.5rem; margin-bottom: 0.85rem;">
-            <h3 style="margin: 0; font-size: 1.4rem; font-weight: 800; color: #0F2C59; display: flex; align-items: center; gap: 0.5rem;">
-                🎯 Clinical Safety Score
-            </h3>
-        </div>
-    """, unsafe_allow_html=True)
-
-    # Main Clinical Safety Score Card with Speedometer Gauge
-    st.markdown("""
-        <div class="clean-card" style="padding: 1.25rem 1.5rem 0.75rem 1.5rem !important; margin-bottom: 1.25rem;">
-    """, unsafe_allow_html=True)
-
-    render_risk_gauge(
-        score=pred["risk_score"],
-        risk_level=pred["risk_level"],
-        confidence=pred["model_confidence"],
-        suffix="%"
+    latest_db = history[0] if history else None
+    db_is_outdated = bool(latest_db and latest_db.get("status") == "outdated")
+    needs_auto_run = (
+        st.session_state.get("last_clinical_assessment") is None
+        and (latest_db is None or db_is_outdated or not latest_db.get("clinical_analysis"))
     )
 
-    st.markdown("</div>", unsafe_allow_html=True)
-
-    # Three Clear Model Output Summary Indicator Cards
-    col_res1, col_res2, col_res3 = st.columns(3)
-
-    with col_res1:
-        r_level = pred["risk_level"]
-        badge_type = "badge-high" if "HIGH" in r_level else ("badge-moderate" if "MODERATE" in r_level else "badge-low")
-        st.markdown(f"""
-            <div class="clean-card" style="text-align: center; padding: 1.25rem 1rem !important;">
-                <div style="font-size: 0.76rem; font-weight: 800; color: #64748B; text-transform: uppercase; letter-spacing: 0.06em;">PREDICTED RISK LEVEL</div>
-                <div style="margin: 0.7rem 0;">
-                    <span class="{badge_type}" style="font-size: 1.12rem; padding: 0.45rem 1.35rem; border-radius: 9999px;">{r_level}</span>
-                </div>
-                <div style="font-size: 0.8rem; color: #64748B;">Classification via Trained ML Pipeline</div>
-            </div>
-        """, unsafe_allow_html=True)
-
-    with col_res2:
-        st.markdown(f"""
-            <div class="clean-card" style="text-align: center; padding: 1.25rem 1rem !important;">
-                <div style="font-size: 0.76rem; font-weight: 800; color: #64748B; text-transform: uppercase; letter-spacing: 0.06em;">PREDICTION CONFIDENCE</div>
-                <div style="font-size: 2.25rem; font-weight: 800; color: #2563EB; margin: 0.3rem 0;">{pred['model_confidence']}%</div>
-                <div style="font-size: 0.8rem; color: #64748B;">Confidence in predicted classification</div>
-            </div>
-        """, unsafe_allow_html=True)
-
-    with col_res3:
-        st.markdown(f"""
-            <div class="clean-card" style="text-align: center; padding: 1.25rem 1rem !important;">
-                <div style="font-size: 0.76rem; font-weight: 800; color: #64748B; text-transform: uppercase; letter-spacing: 0.06em;">ESTIMATED RISK SCORE</div>
-                <div style="font-size: 2.25rem; font-weight: 800; color: #0F172A; margin: 0.3rem 0;">{pred['risk_score']}%</div>
-                <div style="font-size: 0.8rem; color: #64748B;">Overall calculated clinical risk burden</div>
-            </div>
-        """, unsafe_allow_html=True)
-
-    st.markdown("<div style='margin-top: 1rem;'></div>", unsafe_allow_html=True)
-
-    # 7. What Does This Result Mean? Section
-    st.markdown("### 💡 WHAT DOES THIS RESULT MEAN?")
-
-    # Dynamic explanation based on real prediction and actual patient parameters
-    risk_lvl = pred["risk_level"]
-    score_val = pred["risk_score"]
-    med_cnt = len(medications)
-    sym_cnt = len(symptoms)
-
-    if "HIGH" in risk_lvl:
-        explanation_body = (
-            f"Based on the available patient profile ({patient['age']}y, {med_cnt} active medication{'s' if med_cnt != 1 else ''}, "
-            f"{sym_cnt} reported symptom{'s' if sym_cnt != 1 else ''}), the trained machine learning model classified the current case as "
-            f"<strong>High Risk</strong> ({score_val}%). Elevated clinical indicators or significant pharmacological interactions "
-            f"were identified in the evaluated record. Immediate clinical consultation with a healthcare provider is strongly advised."
-        )
-        box_border = "#FCA5A5"
-        box_bg = "#FEF2F2"
-    elif "MODERATE" in risk_lvl:
-        explanation_body = (
-            f"Based on the available patient profile ({patient['age']}y, {med_cnt} active medication{'s' if med_cnt != 1 else ''}, "
-            f"{sym_cnt} reported symptom{'s' if sym_cnt != 1 else ''}), the trained machine learning model classified the current case as "
-            f"<strong>Moderate Risk</strong> ({score_val}%). Moderate risk indicators such as medication interactions, dosage parameters, "
-            f"or underlying conditions warrant targeted observation and scheduled review with a licensed healthcare professional."
-        )
-        box_border = "#FDE68A"
-        box_bg = "#FFFBEB"
-    else:
-        explanation_body = (
-            f"Based on the available patient information ({patient['age']}y, {med_cnt} active medication{'s' if med_cnt != 1 else ''}, "
-            f"{sym_cnt} reported symptom{'s' if sym_cnt != 1 else ''}), the trained machine learning model classified the current case as "
-            f"<strong>Low Risk</strong> ({score_val}%). This result reflects the information currently available in the system, "
-            f"with minimal detected pharmacological conflicts or severe risk factors."
-        )
-        box_border = "#BFDBFE"
-        box_bg = "#EFF6FF"
-
-    st.markdown(f"""
-        <div style="background: {box_bg}; border: 1px solid {box_border}; border-radius: 12px; padding: 1.15rem 1.4rem; margin-bottom: 1.5rem;">
-            <div style="font-size: 0.92rem; color: #1E293B; line-height: 1.55; margin-bottom: 0.65rem;">
-                {explanation_body}
-            </div>
-            <div style="font-size: 0.78rem; color: #64748B; font-weight: 500; border-top: 1px dashed #CBD5E1; padding-top: 0.5rem;">
-                ⚠️ <em>This system is intended for decision-support and educational purposes and does not replace professional medical advice.</em>
-            </div>
-        </div>
-    """, unsafe_allow_html=True)
-
-    # 8. Collapsible Detailed Analysis Sections (Collapsed Initially to Reduce Page Length)
-    st.markdown("### 🔬 Detailed Clinical Analysis")
-    st.caption("Expand the sections below to review in-depth model visualizations, probability distributions, and Explainable AI factors.")
-
-    # Accordion 1: Risk Class Probabilities
-    with st.expander("▶ RISK CLASS PROBABILITIES", expanded=False):
-        st.markdown("""
-            <div style="font-size: 0.85rem; color: #64748B; margin-bottom: 0.75rem;">
-                Actual calibrated probability distribution across clinical risk classes generated directly via <code>model.predict_proba()</code>.
-            </div>
-        """, unsafe_allow_html=True)
-
-        probs = pred.get("probabilities", {})
-        prob_classes = [
-            ("LOW RISK", probs.get("LOW RISK", 0.0), "#10B981"),
-            ("MODERATE RISK", probs.get("MODERATE RISK", 0.0), "#F59E0B"),
-            ("HIGH RISK", probs.get("HIGH RISK", 0.0), "#EF4444")
-        ]
-
-        p_c1, p_c2, p_c3 = st.columns(3)
-        for idx, (cls_name, prob_val, color) in enumerate(prob_classes):
-            col_target = [p_c1, p_c2, p_c3][idx]
-            pct = round(float(prob_val) * 100.0, 1)
-            with col_target:
-                st.markdown(f"""
-                    <div style="background: white; border: 1px solid #E2E8F0; border-top: 4px solid {color}; border-radius: 10px; padding: 0.9rem; text-align: center;">
-                        <div style="font-size: 0.76rem; font-weight: 700; color: #64748B;">{cls_name}</div>
-                        <div style="font-size: 1.6rem; font-weight: 800; color: #0F172A; margin: 0.3rem 0;">{pct}%</div>
-                    </div>
-                """, unsafe_allow_html=True)
-                st.progress(float(min(1.0, max(0.0, prob_val))))
-
-    # Accordion 3: Top Contributing Risk Factors (Explainable AI)
-    with st.expander("▶ TOP CONTRIBUTING RISK FACTORS", expanded=False):
-        st.markdown("""
-            <div style="font-size: 0.85rem; color: #64748B; margin-bottom: 0.85rem;">
-                Explainable AI feature attribution derived dynamically from actual patient data, active medications, symptoms, and trained model weights.
-            </div>
-        """, unsafe_allow_html=True)
-
-        raw_factors = pred.get("top_contributing_factors", [])
-
-        # Normalize factors to structured dicts
-        structured_factors = []
-        for f in raw_factors:
-            if isinstance(f, dict):
-                structured_factors.append(f)
-            elif isinstance(f, str):
-                structured_factors.append({
-                    "factor": f,
-                    "impact": "High" if "High" in f or "Critical" in f else ("Moderate" if "Moderate" in f else "Low"),
-                    "description": f
-                })
-
-        # Separate significant elevated factors (Moderate / High) from baseline
-        significant_factors = [
-            f for f in structured_factors
-            if f.get("impact") in ["High", "Moderate"]
-        ]
-
-        if not significant_factors:
-            st.markdown("""
-                <div style="background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 10px; padding: 1.25rem; text-align: center; color: #475569; margin-bottom: 1rem;">
-                    <div style="font-size: 1.25rem; margin-bottom: 0.35rem;">🛡️</div>
-                    <div style="font-weight: 700; font-size: 0.98rem; color: #1E293B;">
-                        No major risk factors were identified from the available patient information.
-                    </div>
-                    <div style="font-size: 0.82rem; color: #64748B; margin-top: 0.35rem;">
-                        Current inputs indicate absence of acute clinical symptoms, severe drug-drug interactions, or high-risk polypharmacy.
-                    </div>
-                </div>
-            """, unsafe_allow_html=True)
-
-        # Render each factor dynamically with factor name, impact badge, and short explanation
-        for item in structured_factors:
-            factor_name = item.get("factor", "Clinical Risk Indicator")
-            impact = item.get("impact", "Low")
-            desc = item.get("description", "")
-
-            if impact == "High":
-                badge_class = "badge-high"
-                border_color = "#EF4444"
-            elif impact == "Moderate":
-                badge_class = "badge-moderate"
-                border_color = "#F59E0B"
-            else:
-                badge_class = "badge-low"
-                border_color = "#10B981"
-
-            st.markdown(f"""
-                <div style="background: white; border: 1px solid #E2E8F0; border-left: 4px solid {border_color}; border-radius: 10px; padding: 0.95rem 1.25rem; margin-bottom: 0.65rem; box-shadow: 0 1px 3px rgba(0,0,0,0.03);">
-                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.35rem; flex-wrap: wrap; gap: 8px;">
-                        <span style="font-weight: 700; font-size: 0.96rem; color: #0F172A;">{factor_name}</span>
-                        <span class="{badge_class}" style="font-size: 0.76rem; font-weight: 700; padding: 0.2rem 0.65rem;">Impact: {impact}</span>
-                    </div>
-                    <div style="font-size: 0.86rem; color: #475569; line-height: 1.45;">
-                        {desc}
-                    </div>
-                </div>
-            """, unsafe_allow_html=True)
-
-    # 9. Next Step Action Call Button
-    st.markdown("<div style='margin-top: 2.25rem;'></div>", unsafe_allow_html=True)
-    c_col1, c_col2, c_col3 = st.columns([1, 1.8, 1])
-    with c_col2:
-        if st.button("CONTINUE TO AI REMINDER SYSTEM →", key="pred_to_ai_btn", type="primary", use_container_width=True):
+    bc1, bc2, bc3 = st.columns([1.2, 1.2, 1])
+    with bc1:
+        reassess_clicked = st.button("⚡ RUN / REFRESH CLINICAL ANALYSIS", type="primary", use_container_width=True)
+    with bc2:
+        if st.button("📅 GO TO AI REMINDERS →", use_container_width=True):
             st.session_state.process_step = 3
             st.session_state.current_page = "process"
             st.rerun()
+    with bc3:
+        if st.button("✏️ Edit Patient Data", use_container_width=True):
+            st.session_state.process_step = 1
+            st.session_state.current_page = "process"
+            st.rerun()
 
+    if db_is_outdated:
+        st.info("Patient data was updated since the previous assessment. Running fresh clinical analysis automatically...")
+
+    if reassess_clicked or needs_auto_run:
+        with st.spinner("Verifying medicines and clinical interactions against RxNorm, DDInter 2.0, DailyMed, SIDER & FAERS..."):
+            assessment = _execute_and_save_assessment(patient_id, patient, medications, foods, symptoms)
+            st.session_state.last_clinical_assessment = assessment
+            st.session_state.last_interaction_data = assessment["interaction_summary"]
+            st.session_state.risk_analyzed = True
+            st.session_state.gemini_clinical_explanation = None
+            if "patient_bundle" in st.session_state and st.session_state["patient_bundle"]:
+                st.session_state["patient_bundle"]["history"] = get_assessment_history(patient_id) or []
+            history = st.session_state["patient_bundle"]["history"]
+
+    assessment = st.session_state.get("last_clinical_assessment")
+    if not assessment and latest_db and latest_db.get("clinical_analysis"):
+        dca_saved = latest_db["clinical_analysis"]
+        assessment = {
+            "assessment_timestamp": latest_db.get("created_at", ""),
+            "overall_concern": latest_db.get("overall_concern") or dca_saved.get("B_overall_clinical_assessment", {}).get("overall_concern", "Moderate concern"),
+            "contributing_factors": dca_saved.get("B_overall_clinical_assessment", {}).get("contributing_factors", []),
+            "completeness_pct": latest_db.get("completeness_pct") or dca_saved.get("B_overall_clinical_assessment", {}).get("completeness_pct", 0),
+            "limitations": [
+                "Database checks cover RxNorm, DDInter 2.0, DailyMed, SIDER, and FAERS.",
+                "Absence of an interaction record does not guarantee safety.",
+            ],
+            "ml_prediction": dca_saved.get("B_overall_clinical_assessment", {}).get("ml_prediction", {"ml_available": False}),
+            "emergency_assessment": {"is_emergency": bool(latest_db.get("emergency_flag")), "emergency_symptoms": []},
+            "recommendations": dca_saved.get("M_personalized_recommendations", []),
+            "detailed_clinical_analysis": dca_saved,
+        }
+        st.session_state.last_clinical_assessment = assessment
+
+    if not assessment:
+        return
+
+    dca = assessment["detailed_clinical_analysis"]
+    concern = assessment["overall_concern"]
+    ml = assessment["ml_prediction"]
+    emerg = assessment["emergency_assessment"]
+
+    dd_all = dca.get("D_drug_drug_interactions", [])
+    documented_dd = [d for d in dd_all if d.get("severity") in ("Major", "Moderate", "Minor")]
+    major_dd = [d for d in documented_dd if d.get("severity") == "Major"]
+    dis_list = dca.get("E_drug_disease_analysis", [])
+    alg_list = dca.get("F_allergy_analysis", [])
+    df_list = dca.get("G_drug_food_interactions", [])
+    unresolved_list = dca.get("O_unresolved_information", [])
+
+    # -------------------------------------------------------------------------
+    # PROMINENT SAFETY WARNINGS (Always visible without expanding)
+    # -------------------------------------------------------------------------
+    if emerg.get("is_emergency"):
+        render_emergency_alert(emerg.get("emergency_symptoms", []))
+
+    if alg_list or major_dd or any(d.get("severity") == "Major" for d in dis_list):
+        warn_lines = []
+        for a in alg_list:
+            warn_lines.append(f"**Allergy Alert:** {a['medicine']} conflicts with recorded allergy '{a['allergen']}' ({a['source']}).")
+        for d in major_dd:
+            warn_lines.append(f"**Major Drug Interaction:** {d['medicine_1']} + {d['medicine_2']} — {d['description']} ({d['source']}).")
+        for c in dis_list:
+            if c.get("severity") == "Major":
+                warn_lines.append(f"**Condition Contraindication:** {c['medicine']} with {c['condition']} ({c['source']}).")
+        st.error("\n\n".join(warn_lines))
+
+    # -------------------------------------------------------------------------
+    # DETAILED CLINICAL ANALYSIS (6 Consolidated Sections)
+    # -------------------------------------------------------------------------
+    st.markdown("---")
+    st.markdown("### 📋 Detailed Clinical Analysis")
+    st.caption(f"Last assessed: {assessment.get('assessment_timestamp', 'N/A')}  •  Information Completeness: {assessment.get('completeness_pct', 0):.0f}%")
+
+    # =========================================================================
+    # 1. OVERALL HEALTH ASSESSMENT
+    # =========================================================================
+    with st.expander("🩺 1. Overall Health Assessment", expanded=True):
+        oc1, oc2, oc3 = st.columns(3)
+        with oc1:
+            badge_css = _concern_badge_style(concern)
+            st.markdown(f"""
+                <div class="clean-card" style="text-align:center; padding:1.1rem !important; min-height:138px;">
+                    <div style="font-size:0.72rem;font-weight:800;color:#64748B;text-transform:uppercase;">OVERALL CLINICAL CONCERN</div>
+                    <div style="margin:0.75rem 0;">
+                        <span style="{badge_css} font-size:0.98rem; font-weight:800; padding:0.38rem 0.95rem; border-radius:9999px;">{html_lib.escape(concern)}</span>
+                    </div>
+                    <div style="font-size:0.76rem;color:#64748B;">Verified clinical evidence & triage</div>
+                </div>
+            """, unsafe_allow_html=True)
+        with oc2:
+            if ml.get("ml_available"):
+                st.markdown(f"""
+                    <div class="clean-card" style="text-align:center; padding:1.1rem !important; min-height:138px;">
+                        <div style="font-size:0.72rem;font-weight:800;color:#64748B;text-transform:uppercase;">EXPERIMENTAL ML MODEL</div>
+                        <div style="font-size:1.22rem;font-weight:800;color:#1E40AF;margin:0.45rem 0;">{html_lib.escape(str(ml.get('risk_level')))}</div>
+                        <div style="font-size:0.76rem;color:#64748B;">Confidence: {ml.get('model_confidence')}% ({html_lib.escape(str(ml.get('model_name')))})</div>
+                        <div style="font-size:0.68rem;color:#94A3B8;margin-top:0.15rem;">Synthetic benchmark only</div>
+                    </div>
+                """, unsafe_allow_html=True)
+            else:
+                st.markdown(f"""
+                    <div class="clean-card" style="text-align:center; padding:1.1rem !important; min-height:138px;">
+                        <div style="font-size:0.72rem;font-weight:800;color:#64748B;text-transform:uppercase;">EXPERIMENTAL ML MODEL</div>
+                        <div style="font-size:1.05rem;font-weight:700;color:#64748B;margin:0.6rem 0;">Unavailable</div>
+                        <div style="font-size:0.76rem;color:#94A3B8;">{html_lib.escape(str(ml.get('error', 'Model not loaded')))}</div>
+                    </div>
+                """, unsafe_allow_html=True)
+        with oc3:
+            sym_cat = dca.get("I_symptom_assessment", {}).get("category", "Lower concern")
+            st.markdown(f"""
+                <div class="clean-card" style="text-align:center; padding:1.1rem !important; min-height:138px;">
+                    <div style="font-size:0.72rem;font-weight:800;color:#64748B;text-transform:uppercase;">SYMPTOM TRIAGE & COMPLETENESS</div>
+                    <div style="font-size:1.1rem;font-weight:800;color:#0F172A;margin:0.45rem 0;">{html_lib.escape(sym_cat)}</div>
+                    <div style="font-size:0.76rem;color:#64748B;">Completeness: {assessment.get('completeness_pct', 0):.0f}% | Unresolved: {len(unresolved_list)}</div>
+                </div>
+            """, unsafe_allow_html=True)
+
+        # Patient Health Summary + Key Risk Factors side by side
+        s_a = dca.get("A_patient_health_summary", {})
+        k_sec = dca.get("K_risk_factor_explanation", {})
+        p_col, f_col = st.columns(2)
+        with p_col:
+            st.markdown("**Patient Health Summary**")
+            st.write(f"- **Demographics:** {s_a.get('age')}y, {s_a.get('gender')} | **BMI:** {s_a.get('bmi')} | **Blood Group:** {s_a.get('blood_group')}")
+            st.write(f"- **Conditions:** {', '.join(s_a.get('conditions', [])) or 'None reported'}")
+            st.write(f"- **Organ / Special Status:** Kidney: {s_a.get('kidney_condition')} | Liver: {s_a.get('liver_condition')} | Pregnancy: {s_a.get('pregnancy_status')}")
+            st.write(f"- **Lifestyle:** Alcohol: {s_a.get('alcohol_use')} | Smoking: {s_a.get('smoking_status')} | Supplements: {s_a.get('supplements') or 'None'}")
+        with f_col:
+            st.markdown("**Key Contributing Risk Factors**")
+            for item in assessment.get("contributing_factors", []):
+                st.markdown(f"- {item}")
+            for mf in k_sec.get("model_derived_factors", [])[:3]:
+                if isinstance(mf, dict):
+                    st.markdown(f"- *ML Factor ({mf.get('impact', 'Info')}):* {mf.get('factor')} — {mf.get('description')}")
+
+        if unresolved_list:
+            st.warning("**Important Unresolved Information:** " + " • ".join(unresolved_list[:3]) + (f" (+{len(unresolved_list) - 3} more in relevant sections)" if len(unresolved_list) > 3 else ""))
+
+        if gemini_service.is_available():
+            if st.button("💬 Generate Plain-Language Summary (Gemini)", key="gen_gemini_summary_btn"):
+                with st.spinner("Summarizing verified clinical findings..."):
+                    st.session_state.gemini_clinical_explanation = gemini_service.explain_verified_findings(assessment)
+            g_exp = st.session_state.get("gemini_clinical_explanation")
+            if g_exp and g_exp.get("available"):
+                st.info(g_exp["summary"])
+
+        st.caption("Limitations: " + " ".join(assessment.get("limitations", [])))
+
+    # =========================================================================
+    # 2. INDIVIDUAL MEDICINE ANALYSIS
+    # =========================================================================
+    with st.expander("💊 2. Individual Medicine Analysis", expanded=True):
+        meds_c = dca.get("C_individual_medicine_analysis", [])
+        if meds_c:
+            for vm in meds_c:
+                status = vm.get("verification_status", "UNMAPPED")
+                badge = "🟢" if status in ("EXACT", "INGREDIENT_MATCH") else ("🟡" if status == "AMBIGUOUS" else "⚪")
+                st.markdown(f"**{badge} {vm['input_name']}** — `{status}` | Active Ingredient: **{vm.get('active_ingredient') or vm.get('generic_name')}** | RxCUI: `{vm.get('rxcui') or 'Unmapped'}` | Strength: {vm.get('strength') or 'Not specified'}")
+
+                if status == "AMBIGUOUS" and vm.get("candidates"):
+                    st.warning(f"Ambiguous medicine identity. Possible RxNorm matches: {', '.join(vm['candidates'][:3])}")
+                elif status in ("UNMAPPED", "UNAVAILABLE"):
+                    st.warning(f"Medicine '{vm['input_name']}' could not be mapped in RxNorm; label and interaction coverage may be incomplete.")
+
+                secs = vm.get("dailymed", {}).get("sections", {})
+                active_ing = (vm.get("active_ingredient") or vm.get("generic_name") or "").strip()
+                inactive_ing = (secs.get("ingredients_list") or "").strip()
+                if active_ing and inactive_ing:
+                    st.markdown(f"- **Ingredients Used:** **Active:** {active_ing} | **Inactive:** {inactive_ing}")
+                elif active_ing:
+                    st.markdown(f"- **Ingredients Used:** {active_ing}")
+
+                if secs:
+                    if secs.get("indications_usage"):
+                        st.markdown(f"- **Uses:** {secs['indications_usage'][:380]}...")
+                    if secs.get("contraindications"):
+                        st.markdown(f"- **Contraindications:** {secs['contraindications'][:340]}...")
+                    w = secs.get("warnings") or secs.get("warnings_and_precautions") or secs.get("precautions")
+                    if w:
+                        st.markdown(f"- **Precautions:** {w[:340]}...")
+                    st.caption(f"Source: RxNorm ({vm.get('rxcui') or 'Unmapped'}) • {vm['dailymed'].get('source')}")
+                else:
+                    st.caption(f"Source: RxNorm ({vm.get('rxcui') or 'Unmapped'}) • DailyMed label not found in local package.")
+                st.markdown("---")
+        else:
+            st.info("No active medications logged.")
+
+    # =========================================================================
+    # 3. MEDICATION SAFETY ANALYSIS
+    # =========================================================================
+    has_safety_alerts = bool(documented_dd or dis_list or alg_list or any(f.get("severity") != "Info" for f in df_list))
+    with st.expander("🛡️ 3. Medication Safety Analysis", expanded=has_safety_alerts):
+        st.markdown("**Drug–Drug Interactions**")
+        if dd_all:
+            st.dataframe(pd.DataFrame(dd_all), use_container_width=True, hide_index=True)
+        else:
+            st.info("At least two active medicines are required for pairwise interaction analysis.")
+
+        st.markdown("**Drug–Disease & Organ Precautions**")
+        if dis_list:
+            st.dataframe(pd.DataFrame(dis_list), use_container_width=True, hide_index=True)
+        else:
+            st.info("No documented drug–disease contraindications found for current conditions.")
+
+        st.markdown("**Allergy & Cross-Reactivity Analysis**")
+        if alg_list:
+            st.dataframe(pd.DataFrame(alg_list), use_container_width=True, hide_index=True)
+        else:
+            st.info("No direct or cross-reactive allergy matches identified for verified medicines.")
+        unmapped_alg_notes = [u for u in unresolved_list if "Allergy screening" in u]
+        for note in unmapped_alg_notes:
+            st.warning(note)
+
+        st.markdown("**Drug–Food & Lifestyle Interactions**")
+        if df_list:
+            st.dataframe(pd.DataFrame(df_list), use_container_width=True, hide_index=True)
+        else:
+            st.info("No specific food or lifestyle interactions flagged.")
+
+    # =========================================================================
+    # 4. SYMPTOMS & SIDE EFFECTS
+    # =========================================================================
+    with st.expander("🩺 4. Symptoms & Side Effects", expanded=False):
+        sa = dca.get("I_symptom_assessment", {})
+        st.markdown(f"**Symptom Triage:** `{sa.get('category', 'Lower concern')}` — {sa.get('summary', '')}")
+        if sa.get("assessed_symptoms"):
+            st.dataframe(pd.DataFrame(sa["assessed_symptoms"]), use_container_width=True, hide_index=True)
+        if sa.get("follow_up_questions"):
+            st.warning("**Clarification Needed:** " + " | ".join(sa["follow_up_questions"]))
+
+        st.markdown("**Documented Medicine Side Effects & Possible Associations**")
+        se_list = dca.get("H_potential_side_effects", [])
+        if se_list:
+            for item in se_list:
+                st.markdown(f"- **{item['medicine']}**")
+                if item["possible_symptom_associations"]:
+                    st.warning(f"Possible symptom association: {', '.join(item['possible_symptom_associations'])}")
+                if item["sider_common_effects"]:
+                    st.caption(f"SIDER Documented Effects: {', '.join(item['sider_common_effects'][:12])}")
+                if item["faers_top_signals"]:
+                    sig_str = ", ".join([f"{s['reaction_pt']} ({s['total_reports']} reports)" for s in item["faers_top_signals"][:5]])
+                    st.caption(f"FAERS Pharmacovigilance Signals (reporting counts, not probabilities): {sig_str}")
+        else:
+            st.info("No medication side-effect profiles available.")
+
+    # =========================================================================
+    # 5. MEDICATION & ADMINISTRATION GUIDELINES
+    # =========================================================================
+    with st.expander("📅 5. Medication & Administration Guidelines", expanded=False):
+        dos_list = dca.get("J_dosage_and_administration", [])
+        if dos_list:
+            dos_table = [
+                {
+                    "Medicine": d["medicine"],
+                    "Strength": d["strength"],
+                    "Prescribed Dosage": d["prescribed_dosage"],
+                    "Actual Dosage": d["actual_dosage"],
+                    "Frequency": d["frequency"],
+                    "Route": d["route"],
+                    "Food Timing": d["food_timing"],
+                    "Concerns": "; ".join(d["concerns"]) if d["concerns"] else "None",
+                }
+                for d in dos_list
+            ]
+            st.dataframe(pd.DataFrame(dos_table), use_container_width=True, hide_index=True)
+            for d in dos_list:
+                if d.get("label_guidance"):
+                    st.caption(f"**{d['medicine']} (DailyMed Guidance):** {d['label_guidance']}")
+        else:
+            st.info("No medications to evaluate.")
+
+        l_sec = dca.get("L_scheduling_considerations", [])
+        if l_sec:
+            st.markdown("**Scheduling Considerations**")
+            for item in l_sec:
+                st.markdown(f"- {item}")
+
+    # =========================================================================
+    # 6. PERSONALIZED RECOMMENDATIONS
+    # =========================================================================
+    with st.expander("📌 6. Personalized Recommendations", expanded=True):
+        recs = assessment.get("recommendations", [])
+        if recs:
+            for rec in recs:
+                prio = rec.get("priority", "Standard")
+                icon = "🚨" if prio == "Critical" else ("⚠️" if prio == "High" else ("🔎" if prio == "Medium" else "ℹ️"))
+                st.markdown(f"- {icon} **[{rec.get('category')}]** {rec.get('text')}")
+        if unresolved_list:
+            st.markdown("**Unresolved Items Requiring Verification:**")
+            for u_item in unresolved_list:
+                st.markdown(f"- ⚠️ {u_item}")
+
+    # =========================================================================
+    # ASSESSMENT HISTORY (Separate Section at Bottom)
+    # =========================================================================
+    st.markdown("---")
+    st.markdown("### 📜 Assessment History")
+    if history:
+        hist_rows = [
+            {
+                "ID": h["id"],
+                "Timestamp": h["created_at"],
+                "Status": h.get("status", "current"),
+                "Concern": h.get("overall_concern") or h.get("risk_level"),
+                "Completeness %": h.get("completeness_pct"),
+                "Model Version": h.get("model_version") or "legacy",
+            }
+            for h in history
+        ]
+        st.dataframe(pd.DataFrame(hist_rows), use_container_width=True, hide_index=True)
+    else:
+        st.info("No previous assessments recorded.")

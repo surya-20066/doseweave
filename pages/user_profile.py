@@ -4,6 +4,7 @@ Displays authenticated user account details, linked clinical patient record,
 medical summary, profile completion status, real recent activity, and quick workflow actions.
 """
 
+import os
 import streamlit as st
 import pandas as pd
 from datetime import datetime
@@ -453,6 +454,186 @@ def render_user_profile():
                 st.markdown(f"**Time Zone:** `{patient.get('timezone') or 'UTC'}`")
         else:
             st.info("No patient profile created yet. Complete Step 1 to set your routine.")
+
+    # -------------------------------------------------------------------------
+    # 5. NOTIFICATION SETTINGS (Moved from AI Reminder)
+    # -------------------------------------------------------------------------
+    st.divider()
+    render_clean_html("""
+<div style="font-size: 0.82rem; font-weight: 800; color: #2563EB; letter-spacing: 0.06em; text-transform: uppercase; margin-bottom: 0.5rem;">
+    NOTIFICATION SETTINGS
+</div>
+""")
+    st.caption("Configure notification channels, lead time, categories, timezone, quiet hours, and email verification.")
+
+    from database.database import (
+        get_reminder_preferences, save_reminder_preferences,
+        create_in_app_notification, log_audit_event
+    )
+    from services.reminder_service import reminder_service
+    from services.email_service import email_service
+
+    prefs = get_reminder_preferences(user_id)
+    is_email_verified = bool(fresh_user.get("email_verified"))
+    registered_email = fresh_user.get("email", "")
+
+    with st.form("profile_notification_prefs_form"):
+        np1, np2 = st.columns(2)
+        with np1:
+            st.markdown("**Notification Channels**")
+            in_app_en = st.checkbox("In-App Notifications & Bell Center", value=bool(prefs.get("in_app_enabled", 1)))
+            email_en = st.checkbox("Email Notifications (Explicit Opt-In)", value=bool(prefs.get("email_enabled", 0)))
+            browser_en = st.checkbox("Browser Alerts (when tab is active)", value=bool(prefs.get("browser_enabled", 1)))
+            sound_en = st.checkbox("Audio Notification Chime", value=bool(prefs.get("sound_enabled", 1)))
+
+            lead_opts = [0, 5, 10, 15, 30, 60]
+            cur_lead = int(prefs.get("reminder_lead_minutes") or 0)
+            lead_idx = lead_opts.index(cur_lead) if cur_lead in lead_opts else 0
+            lead_mins = st.selectbox(
+                "Medication Reminder Lead Time",
+                options=lead_opts,
+                index=lead_idx,
+                format_func=lambda m: "At scheduled medication time" if m == 0 else f"{m} minutes before",
+            )
+
+            snooze_opts = [5, 10, 15, 30, 60]
+            cur_snz = int(prefs.get("default_snooze_minutes") or 15)
+            snz_idx = snooze_opts.index(cur_snz) if cur_snz in snooze_opts else 2
+            def_snooze = st.selectbox("Default Snooze Duration", options=snooze_opts, index=snz_idx, format_func=lambda m: f"{m} minutes")
+
+        with np2:
+            st.markdown("**Timezone, Quiet Hours & Privacy**")
+            tz_opts = ["UTC", "Asia/Kolkata", "America/New_York", "America/Chicago", "America/Los_Angeles", "Europe/London", "Europe/Berlin"]
+            cur_tz = prefs.get("timezone") or (patient.get("timezone") if patient else "UTC") or "UTC"
+            if cur_tz not in tz_opts:
+                tz_opts.insert(0, cur_tz)
+            pref_tz = st.selectbox("Timezone", options=tz_opts, index=tz_opts.index(cur_tz))
+
+            lang_opts = ["en", "hi", "es"]
+            cur_lang = prefs.get("preferred_language") or "en"
+            pref_lang = st.selectbox("Preferred Language", options=lang_opts, index=lang_opts.index(cur_lang) if cur_lang in lang_opts else 0)
+
+            freq_opts = ["minimal", "standard", "persistent"]
+            cur_freq = prefs.get("reminder_frequency") or "standard"
+            rem_freq = st.selectbox("Reminder Frequency", options=freq_opts, index=freq_opts.index(cur_freq) if cur_freq in freq_opts else 1)
+
+            missed_fu = st.checkbox("Missed-Dose Follow-Up Notifications", value=bool(prefs.get("missed_dose_followup_enabled", 1)))
+            priv_opts = ["private", "detailed"]
+            cur_priv = prefs.get("email_privacy_mode") or "private"
+            email_priv = st.selectbox(
+                "Email Privacy Mode",
+                options=priv_opts,
+                index=priv_opts.index(cur_priv) if cur_priv in priv_opts else 0,
+                format_func=lambda m: "Private (no medicine names in email)" if m == "private" else "Detailed (include confirmed medicine & dose)",
+            )
+
+        st.markdown("**Quiet Hours** *(Does not alter prescribed medication timings or imply delayed dosing is clinically safe)*")
+        qh1, qh2, qh3 = st.columns(3)
+        with qh1:
+            qh_en = st.checkbox("Enable Quiet Hours", value=bool(prefs.get("quiet_hours_enabled", 0)))
+        with qh2:
+            qh_start = st.text_input("Quiet Start (HH:MM)", value=prefs.get("quiet_hours_start") or "22:00")
+        with qh3:
+            qh_end = st.text_input("Quiet End (HH:MM)", value=prefs.get("quiet_hours_end") or "07:00")
+
+        st.markdown("**Notification Categories**")
+        cc1, cc2, cc3 = st.columns(3)
+        with cc1:
+            cat_med = st.checkbox("Medication Reminders", value=bool(prefs.get("cat_medication_reminders", 1)))
+            cat_clin = st.checkbox("Clinical Alerts", value=bool(prefs.get("cat_clinical_alerts", 1)))
+        with cc2:
+            cat_sched = st.checkbox("Schedule Updates", value=bool(prefs.get("cat_schedule_updates", 1)))
+            cat_health = st.checkbox("Health Assessments", value=bool(prefs.get("cat_health_assessments", 1)))
+        with cc3:
+            cat_refill = st.checkbox("Medication Refill Reminders", value=bool(prefs.get("cat_refill_reminders", 1)))
+            cat_acct = st.checkbox("Account Notifications", value=bool(prefs.get("cat_account_notifications", 1)))
+
+        save_notif_prefs = st.form_submit_button("SAVE NOTIFICATION SETTINGS", type="primary", use_container_width=True)
+
+    if save_notif_prefs:
+        ok_save = save_reminder_preferences(
+            user_id=user_id,
+            in_app_enabled=in_app_en,
+            email_enabled=email_en,
+            email_address=registered_email,
+            browser_enabled=browser_en,
+            sound_enabled=sound_en,
+            reminder_lead_minutes=lead_mins,
+            timezone=pref_tz,
+            preferred_language=pref_lang,
+            quiet_hours_enabled=qh_en,
+            quiet_hours_start=qh_start,
+            quiet_hours_end=qh_end,
+            reminder_frequency=rem_freq,
+            missed_dose_followup_enabled=missed_fu,
+            default_snooze_minutes=def_snooze,
+            email_privacy_mode=email_priv,
+            cat_medication_reminders=cat_med,
+            cat_clinical_alerts=cat_clin,
+            cat_schedule_updates=cat_sched,
+            cat_health_assessments=cat_health,
+            cat_refill_reminders=cat_refill,
+            cat_account_notifications=cat_acct,
+        )
+        if ok_save:
+            if cat_acct:
+                create_in_app_notification(
+                    user_id=user_id,
+                    patient_id=patient["id"] if patient else None,
+                    category="account",
+                    event_type="preferences_updated",
+                    title="Notification Preferences Updated",
+                    message="Your notification channel, timing, and privacy preferences were saved.",
+                    priority="low",
+                    action_page="profile",
+                    action_label="Notification Settings",
+                )
+            log_audit_event(user_id, "NOTIFICATION_PREFS_UPDATED", "reminder_preferences", user_id, "Updated notification preferences")
+            st.success("Notification settings saved.")
+            st.rerun()
+        else:
+            st.error("Failed to save notification settings.")
+
+    # Email Verification & Test Delivery
+    with st.expander("📧 Email Verification & Test Delivery", expanded=False):
+        smtp_ok, smtp_msg = email_service.is_configured()
+        st.markdown(f"**Registered Email:** `{registered_email}` &nbsp;|&nbsp; **Verification Status:** `{'VERIFIED' if is_email_verified else 'UNVERIFIED'}`")
+        st.caption("Verification codes, test emails, and email notifications are sent directly to your registered email address.")
+
+        ev1, ev2 = st.columns(2)
+        with ev1:
+            if not is_email_verified:
+                if st.button("📨 Send Verification Code", key="btn_send_email_verify", use_container_width=True):
+                    if not smtp_ok:
+                        st.warning(f"Email delivery is not configured on the server yet ({smtp_msg}).")
+                    else:
+                        ok_v, msg_v = reminder_service.request_email_verification(user_id, registered_email)
+                        if ok_v:
+                            st.success(msg_v)
+                        else:
+                            st.error(msg_v)
+                v_code = st.text_input("Enter 6-digit Verification Code", key="inp_email_verify_code")
+                if st.button("✓ Verify Email", key="btn_confirm_email_verify", use_container_width=True, type="primary"):
+                    ok_c, msg_c = reminder_service.confirm_email_verification(user_id, v_code)
+                    if ok_c:
+                        st.success(msg_c)
+                        st.rerun()
+                    else:
+                        st.error(msg_c)
+            else:
+                st.success("Email address is verified for DoseWeave notifications.")
+        with ev2:
+            if st.button("📤 Send Test Email", key="btn_prof_test_email", use_container_width=True, disabled=not is_email_verified):
+                if not smtp_ok:
+                    st.warning(f"Email delivery is not configured on the server yet ({smtp_msg}).")
+                else:
+                    ok_t, msg_t = reminder_service.send_test_email(user_id, registered_email)
+                    if ok_t:
+                        st.success(msg_t)
+                    else:
+                        st.error(msg_t)
+            if not is_email_verified:
+                st.caption("Verify your email address first to enable test email delivery.")
 
     # Protected link to Admin Dashboard if user has administrative rights
     if user and user.get("role") == "admin":

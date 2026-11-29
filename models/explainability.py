@@ -84,7 +84,6 @@ class ExplainabilityService:
         # 1. Critical / Acute Symptoms Check
         severe_symptoms = int(raw.get("severe_symptom_count", 0))
         total_symptoms = int(raw.get("symptom_count", 0))
-        symptom_score = float(raw.get("symptom_risk_score", 0.0))
 
         if severe_symptoms > 0:
             factors.append(RiskFactor({
@@ -92,8 +91,8 @@ class ExplainabilityService:
                 "impact": "High",
                 "description": f"Presence of {severe_symptoms} severe clinical symptom(s) requiring immediate evaluation."
             }))
-        elif total_symptoms > 0 and symptom_score > 0:
-            impact = "Moderate" if total_symptoms >= 3 or symptom_score >= 15.0 else "Low"
+        elif total_symptoms > 0:
+            impact = "Moderate" if total_symptoms >= 3 else "Low"
             factors.append(RiskFactor({
                 "factor": "Reported Clinical Symptoms",
                 "impact": impact,

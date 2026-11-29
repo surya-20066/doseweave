@@ -6,6 +6,7 @@ users, patient profiles, medications, foods, symptoms, and risk assessment recor
 
 import sqlite3
 import os
+import sys
 import json
 import hashlib
 import shutil
@@ -14,11 +15,12 @@ from database.schema import SCHEMA_SQL
 from utils.logging_config import logger
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
-DB_PATH = os.path.join(DATA_DIR, "doseweave.db")
+_DEFAULT_DB = os.path.join(DATA_DIR, "doseweave_test.db") if "unittest" in sys.modules else os.path.join(DATA_DIR, "doseweave.db")
+DB_PATH = os.getenv("DOSEWEAVE_DB_PATH") or _DEFAULT_DB
 LEGACY_DB_PATH = os.path.join(DATA_DIR, "medisafe.db")
 
-# Automatically mirror legacy db if doseweave.db does not exist yet
-if not os.path.exists(DB_PATH) and os.path.exists(LEGACY_DB_PATH):
+# Automatically mirror legacy db only for the main application DB
+if "unittest" not in sys.modules and not os.path.exists(DB_PATH) and os.path.exists(LEGACY_DB_PATH):
     try:
         shutil.copy2(LEGACY_DB_PATH, DB_PATH)
     except Exception:
@@ -27,29 +29,94 @@ if not os.path.exists(DB_PATH) and os.path.exists(LEGACY_DB_PATH):
 SALT = "medisafe_ai_secure_salt_2026"
 DOSEWEAVE_SALT = "doseweave_secure_salt_2026"
 
+import hmac
+
+try:
+    from argon2 import PasswordHasher, exceptions as argon_exceptions
+    _ARGON2_HASHER = PasswordHasher(
+        time_cost=3,
+        memory_cost=65536,
+        parallelism=4,
+        hash_len=32,
+        salt_len=16
+    )
+    HAS_ARGON2 = True
+except Exception:
+    HAS_ARGON2 = False
+    _ARGON2_HASHER = None
+
 _DB_INITIALIZED = False
 
 def hash_password(password: str) -> str:
-    """Hash password using salted SHA-256."""
-    return hashlib.sha256((password + SALT).encode("utf-8")).hexdigest()
+    """Hash password using Argon2id with unique cryptographically secure salt."""
+    if HAS_ARGON2 and _ARGON2_HASHER:
+        return _ARGON2_HASHER.hash(password)
+    # Secure fallback if argon2 unavailable
+    salt = os.urandom(16).hex()
+    dk = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt.encode('utf-8'), 100000)
+    return f"$pbkdf2$100000${salt}${dk.hex()}"
+
+def verify_password_with_migration(password: str, password_hash: str) -> Tuple[bool, bool]:
+    """
+    Verify input password against stored hash with backward compatibility.
+    Supports Argon2id, PBKDF2-HMAC-SHA256, and legacy salted SHA-256.
+    Returns (is_valid, needs_rehash).
+    """
+    if not password or not password_hash:
+        return False, False
+
+    # 1. Argon2id Verification
+    if password_hash.startswith("$argon2"):
+        if HAS_ARGON2 and _ARGON2_HASHER:
+            try:
+                is_valid = _ARGON2_HASHER.verify(password_hash, password)
+                needs_rehash = _ARGON2_HASHER.check_needs_rehash(password_hash)
+                return is_valid, needs_rehash
+            except Exception:
+                return False, False
+        return False, False
+
+    # 2. PBKDF2 Verification
+    if password_hash.startswith("$pbkdf2$"):
+        try:
+            parts = password_hash.split("$")
+            rounds = int(parts[2])
+            salt = parts[3]
+            expected = parts[4]
+            dk = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt.encode('utf-8'), rounds)
+            if hmac.compare_digest(dk.hex(), expected):
+                return True, True  # Valid, rehash to Argon2id
+            return False, False
+        except Exception:
+            return False, False
+
+    # 3. Legacy SHA-256 salted hashes
+    legacy_1 = hashlib.sha256((password + SALT).encode("utf-8")).hexdigest()
+    legacy_2 = hashlib.sha256((password + DOSEWEAVE_SALT).encode("utf-8")).hexdigest()
+    if hmac.compare_digest(legacy_1, password_hash) or hmac.compare_digest(legacy_2, password_hash):
+        return True, True  # Valid, needs immediate migration to Argon2id
+
+    return False, False
 
 def verify_password(password: str, password_hash: str) -> bool:
-    """Verify input password against stored hash with backward compatibility."""
-    if hash_password(password) == password_hash:
-        return True
-    if hashlib.sha256((password + DOSEWEAVE_SALT).encode("utf-8")).hexdigest() == password_hash:
-        return True
-    return False
+    """Verify input password against stored hash."""
+    valid, _ = verify_password_with_migration(password, password_hash)
+    return valid
+
+_WAL_CONFIGURED_PATHS = set()
 
 def get_db_connection():
-    """Create and return an optimized database connection with WAL mode and row caching."""
+    """Create and return an optimized database connection with cached WAL setup."""
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA journal_mode = WAL")
+    if DB_PATH not in _WAL_CONFIGURED_PATHS:
+        conn.execute("PRAGMA journal_mode = WAL")
+        _WAL_CONFIGURED_PATHS.add(DB_PATH)
     conn.execute("PRAGMA synchronous = NORMAL")
-    conn.execute("PRAGMA cache_size = 10000")
+    conn.execute("PRAGMA temp_store = MEMORY")
+    conn.execute("PRAGMA cache_size = -16000")
     return conn
 
 def _run_migrations(conn):
@@ -60,8 +127,28 @@ def _run_migrations(conn):
     u_cols = [row["name"] for row in cursor.fetchall()]
     if "role" not in u_cols:
         cursor.execute("ALTER TABLE users ADD COLUMN role TEXT DEFAULT 'patient'")
+    if "status" not in u_cols:
+        cursor.execute("ALTER TABLE users ADD COLUMN status TEXT DEFAULT 'active'")
+    if "is_verified" not in u_cols:
+        cursor.execute("ALTER TABLE users ADD COLUMN is_verified INTEGER DEFAULT 1")
+    if "last_login" not in u_cols:
+        cursor.execute("ALTER TABLE users ADD COLUMN last_login TIMESTAMP")
+    if "failed_login_attempts" not in u_cols:
+        cursor.execute("ALTER TABLE users ADD COLUMN failed_login_attempts INTEGER DEFAULT 0")
+    if "session_revoked_at" not in u_cols:
+        cursor.execute("ALTER TABLE users ADD COLUMN session_revoked_at TIMESTAMP")
+    if "password_algo" not in u_cols:
+        cursor.execute("ALTER TABLE users ADD COLUMN password_algo TEXT DEFAULT 'argon2id'")
     if "timezone" not in u_cols:
         cursor.execute("ALTER TABLE users ADD COLUMN timezone TEXT DEFAULT 'UTC'")
+    if "email_verified" not in u_cols:
+        cursor.execute("ALTER TABLE users ADD COLUMN email_verified INTEGER DEFAULT 0")
+    if "email_verified_at" not in u_cols:
+        cursor.execute("ALTER TABLE users ADD COLUMN email_verified_at TIMESTAMP")
+    if "email_verification_token_hash" not in u_cols:
+        cursor.execute("ALTER TABLE users ADD COLUMN email_verification_token_hash TEXT")
+    if "email_verification_expires_at" not in u_cols:
+        cursor.execute("ALTER TABLE users ADD COLUMN email_verification_expires_at TIMESTAMP")
 
     # 2. Patients table migrations
     cursor.execute("PRAGMA table_info(patients)")
@@ -80,6 +167,20 @@ def _run_migrations(conn):
         cursor.execute("ALTER TABLE patients ADD COLUMN dinner_time TEXT DEFAULT '20:00'")
     if "timezone" not in p_cols:
         cursor.execute("ALTER TABLE patients ADD COLUMN timezone TEXT DEFAULT 'UTC'")
+    if "kidney_condition" not in p_cols:
+        cursor.execute("ALTER TABLE patients ADD COLUMN kidney_condition TEXT DEFAULT 'Unknown'")
+    if "liver_condition" not in p_cols:
+        cursor.execute("ALTER TABLE patients ADD COLUMN liver_condition TEXT DEFAULT 'Unknown'")
+    if "pregnancy_status" not in p_cols:
+        cursor.execute("ALTER TABLE patients ADD COLUMN pregnancy_status TEXT DEFAULT 'Not applicable'")
+    if "lab_notes" not in p_cols:
+        cursor.execute("ALTER TABLE patients ADD COLUMN lab_notes TEXT")
+    if "alcohol_use" not in p_cols:
+        cursor.execute("ALTER TABLE patients ADD COLUMN alcohol_use TEXT DEFAULT 'Unknown'")
+    if "smoking_status" not in p_cols:
+        cursor.execute("ALTER TABLE patients ADD COLUMN smoking_status TEXT DEFAULT 'Unknown'")
+    if "supplements" not in p_cols:
+        cursor.execute("ALTER TABLE patients ADD COLUMN supplements TEXT")
 
     # 3. Medications table migrations
     cursor.execute("PRAGMA table_info(medications)")
@@ -100,18 +201,171 @@ def _run_migrations(conn):
         cursor.execute("ALTER TABLE medications ADD COLUMN instructions TEXT")
     if "source_type" not in m_cols:
         cursor.execute("ALTER TABLE medications ADD COLUMN source_type TEXT DEFAULT 'Manual'")
+    if "brand_name" not in m_cols:
+        cursor.execute("ALTER TABLE medications ADD COLUMN brand_name TEXT")
+    if "active_ingredient" not in m_cols:
+        cursor.execute("ALTER TABLE medications ADD COLUMN active_ingredient TEXT")
+    if "rxcui" not in m_cols:
+        cursor.execute("ALTER TABLE medications ADD COLUMN rxcui TEXT")
+    if "verification_status" not in m_cols:
+        cursor.execute("ALTER TABLE medications ADD COLUMN verification_status TEXT DEFAULT 'Unverified'")
+    if "intake_method" not in m_cols:
+        cursor.execute("ALTER TABLE medications ADD COLUMN intake_method TEXT DEFAULT 'Manual'")
+    if "original_input" not in m_cols:
+        cursor.execute("ALTER TABLE medications ADD COLUMN original_input TEXT")
+    if "recognition_model_version" not in m_cols:
+        cursor.execute("ALTER TABLE medications ADD COLUMN recognition_model_version TEXT")
+    if "verification_evidence" not in m_cols:
+        cursor.execute("ALTER TABLE medications ADD COLUMN verification_evidence TEXT")
+    if "med_status" not in m_cols:
+        cursor.execute("ALTER TABLE medications ADD COLUMN med_status TEXT DEFAULT 'confirmed'")
+    if "updated_at" not in m_cols:
+        cursor.execute("ALTER TABLE medications ADD COLUMN updated_at TIMESTAMP")
 
-    # 4. Guarantee dedicated administrator account exists
-    cursor.execute("SELECT user_id FROM users WHERE LOWER(email) = 'admin@doseweave.ai'")
+    # 3b. Symptoms table migrations
+    cursor.execute("PRAGMA table_info(symptoms)")
+    s_cols = [row["name"] for row in cursor.fetchall()]
+    for col_name, col_def in [
+        ("duration", "TEXT"),
+        ("frequency", "TEXT"),
+        ("onset", "TEXT"),
+        ("progression", "TEXT"),
+        ("associated_symptoms", "TEXT"),
+        ("notes", "TEXT"),
+    ]:
+        if col_name not in s_cols:
+            cursor.execute(f"ALTER TABLE symptoms ADD COLUMN {col_name} {col_def}")
+
+    # 3c. Risk assessments table migrations
+    cursor.execute("PRAGMA table_info(risk_assessments)")
+    r_cols = [row["name"] for row in cursor.fetchall()]
+    for col_name, col_def in [
+        ("status", "TEXT DEFAULT 'current'"),
+        ("model_version", "TEXT"),
+        ("dataset_versions_json", "TEXT"),
+        ("clinical_analysis_json", "TEXT"),
+        ("patient_snapshot_json", "TEXT"),
+        ("evidence_json", "TEXT"),
+        ("unresolved_json", "TEXT"),
+        ("overall_concern", "TEXT"),
+        ("completeness_pct", "REAL"),
+    ]:
+        if col_name not in r_cols:
+            cursor.execute(f"ALTER TABLE risk_assessments ADD COLUMN {col_name} {col_def}")
+
+    # 4. Audit logs migrations
+    cursor.execute("PRAGMA table_info(audit_logs)")
+    a_cols = [row["name"] for row in cursor.fetchall()]
+    if "severity" not in a_cols:
+        cursor.execute("ALTER TABLE audit_logs ADD COLUMN severity TEXT DEFAULT 'INFO'")
+
+    # 4b. Medication schedules, doses, preferences, and reminder notifications migrations
+    cursor.execute("PRAGMA table_info(medication_schedules)")
+    ms_cols = [row["name"] for row in cursor.fetchall()]
+    for col_name, col_def in [
+        ("version", "INTEGER DEFAULT 1"),
+        ("needs_reassessment", "INTEGER DEFAULT 0"),
+        ("updated_at", "TIMESTAMP"),
+    ]:
+        if col_name not in ms_cols:
+            cursor.execute(f"ALTER TABLE medication_schedules ADD COLUMN {col_name} {col_def}")
+
+    cursor.execute("PRAGMA table_info(scheduled_doses)")
+    sd_cols = [row["name"] for row in cursor.fetchall()]
+    for col_name, col_def in [
+        ("schedule_version", "INTEGER DEFAULT 1"),
+        ("scheduled_timestamp_utc", "TEXT"),
+        ("timezone", "TEXT DEFAULT 'UTC'"),
+        ("taken_at", "TIMESTAMP"),
+        ("created_at", "TIMESTAMP"),
+    ]:
+        if col_name not in sd_cols:
+            cursor.execute(f"ALTER TABLE scheduled_doses ADD COLUMN {col_name} {col_def}")
+
+    cursor.execute("PRAGMA table_info(reminder_preferences)")
+    rp_cols = [row["name"] for row in cursor.fetchall()]
+    for col_name, col_def in [
+        ("timezone", "TEXT DEFAULT 'UTC'"),
+        ("preferred_language", "TEXT DEFAULT 'en'"),
+        ("quiet_hours_enabled", "INTEGER DEFAULT 0"),
+        ("quiet_hours_start", "TEXT DEFAULT '22:00'"),
+        ("quiet_hours_end", "TEXT DEFAULT '07:00'"),
+        ("reminder_frequency", "TEXT DEFAULT 'standard'"),
+        ("missed_dose_followup_enabled", "INTEGER DEFAULT 1"),
+        ("default_snooze_minutes", "INTEGER DEFAULT 15"),
+        ("email_privacy_mode", "TEXT DEFAULT 'private'"),
+        ("cat_medication_reminders", "INTEGER DEFAULT 1"),
+        ("cat_clinical_alerts", "INTEGER DEFAULT 1"),
+        ("cat_schedule_updates", "INTEGER DEFAULT 1"),
+        ("cat_health_assessments", "INTEGER DEFAULT 1"),
+        ("cat_refill_reminders", "INTEGER DEFAULT 1"),
+        ("cat_account_notifications", "INTEGER DEFAULT 1"),
+    ]:
+        if col_name not in rp_cols:
+            cursor.execute(f"ALTER TABLE reminder_preferences ADD COLUMN {col_name} {col_def}")
+
+    cursor.execute("PRAGMA table_info(reminder_notifications)")
+    rn_cols = [row["name"] for row in cursor.fetchall()]
+    for col_name, col_def in [
+        ("schedule_id", "INTEGER"),
+        ("schedule_version", "INTEGER DEFAULT 1"),
+        ("event_type", "TEXT DEFAULT 'dose_due'"),
+        ("idempotency_key", "TEXT"),
+        ("attempt_count", "INTEGER DEFAULT 0"),
+        ("max_attempts", "INTEGER DEFAULT 3"),
+        ("next_retry_at", "TIMESTAMP"),
+        ("claimed_by", "TEXT"),
+        ("claimed_at", "TIMESTAMP"),
+        ("snoozed_until", "TIMESTAMP"),
+    ]:
+        if col_name not in rn_cols:
+            cursor.execute(f"ALTER TABLE reminder_notifications ADD COLUMN {col_name} {col_def}")
+
+    # Unique indexes and query performance indexes
+    cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_reminder_idempotency ON reminder_notifications(idempotency_key) WHERE idempotency_key IS NOT NULL")
+    cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_dedupe ON notifications(user_id, dedupe_key) WHERE dedupe_key IS NOT NULL")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_notifications_user_unread ON notifications(user_id, is_archived, is_read, created_at DESC)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_doses_patient_date ON scheduled_doses(patient_id, scheduled_date, scheduled_time)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_reminder_due ON reminder_notifications(delivery_status, scheduled_for)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_patients_user ON patients(user_id)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_conditions_patient ON medical_conditions(patient_id)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_allergies_patient ON allergies(patient_id)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at DESC)")
+
+    # 5. Clinical corrections table
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS clinical_corrections (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            patient_id INTEGER NOT NULL,
+            authorized_by_user_id INTEGER NOT NULL,
+            entity_type TEXT NOT NULL,
+            entity_id INTEGER,
+            reason TEXT NOT NULL,
+            previous_value TEXT,
+            new_value TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY(patient_id) REFERENCES patients(id) ON DELETE CASCADE,
+            FOREIGN KEY(authorized_by_user_id) REFERENCES users(user_id)
+        )
+    """)
+
+    # 6. Administrative role provisioning (with secure Argon2id hashes, no plaintext in logs)
+    cursor.execute("SELECT user_id, role, password_hash FROM users WHERE LOWER(email) = 'admin@doseweave.ai'")
     admin_row = cursor.fetchone()
     if not admin_row:
-        admin_hash = hash_password("admin123")
+        initial_pw = os.getenv("DOSEWEAVE_INITIAL_ADMIN_PASSWORD", "admin123")
+        admin_hash = hash_password(initial_pw)
         cursor.execute("""
-            INSERT INTO users (full_name, email, password_hash, role)
-            VALUES ('System Administrator', 'admin@doseweave.ai', ?, 'admin')
+            INSERT INTO users (full_name, email, password_hash, role, status, is_verified, password_algo)
+            VALUES ('System Administrator', 'admin@doseweave.ai', ?, 'admin', 'active', 1, 'argon2id')
         """, (admin_hash,))
     else:
-        cursor.execute("UPDATE users SET role = 'admin' WHERE LOWER(email) = 'admin@doseweave.ai'")
+        if admin_row["role"] != "admin":
+            cursor.execute("UPDATE users SET role = 'admin' WHERE user_id = ?", (admin_row["user_id"],))
+
+    # Ensure no legacy evaluator/support/super_admin roles remain
+    cursor.execute("UPDATE users SET role = 'admin' WHERE role = 'super_admin'")
+    cursor.execute("UPDATE users SET role = 'patient' WHERE role IN ('evaluator', 'support')")
 
     conn.commit()
 
@@ -207,20 +461,54 @@ def create_user(full_name: str, email: str, password: str) -> Tuple[bool, str, O
     finally:
         conn.close()
 
-def verify_user(email: str, password: str) -> Optional[Dict[str, Any]]:
-    """Authenticates user and returns user dictionary if successful."""
+def verify_user(email: str, password: str, client_ip: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """
+    Authenticates user, verifies password with Argon2id / legacy migration,
+    checks account status, updates security metadata, and returns user dict.
+    """
     conn = get_db_connection()
     try:
         cur = conn.cursor()
         cur.execute("SELECT * FROM users WHERE LOWER(email) = LOWER(?)", (email.strip(),))
         row = cur.fetchone()
         if not row:
+            log_audit_event(None, "AUTH_FAILURE", "users", None, f"Login failed: Unknown email {email.strip()}", client_ip, severity="WARNING")
             return None
         user = dict(row)
-        if verify_password(password, user["password_hash"]):
+
+        # Check account suspension
+        if user.get("status") == "suspended":
+            log_audit_event(user["user_id"], "AUTH_BLOCKED", "users", user["user_id"], "Login blocked: Account is suspended", client_ip, severity="CRITICAL")
+            return {"error": "ACCOUNT_SUSPENDED", "message": "This account is suspended. Contact an administrator."}
+
+        is_valid, needs_rehash = verify_password_with_migration(password, user["password_hash"])
+        if is_valid:
+            # Migration to Argon2id if legacy hash
+            if needs_rehash:
+                new_hash = hash_password(password)
+                cur.execute(
+                    "UPDATE users SET password_hash = ?, password_algo = 'argon2id', failed_login_attempts = 0, last_login = CURRENT_TIMESTAMP WHERE user_id = ?",
+                    (new_hash, user["user_id"])
+                )
+                logger.info(f"Transparently migrated user {user['user_id']} password to Argon2id.")
+            else:
+                cur.execute(
+                    "UPDATE users SET failed_login_attempts = 0, last_login = CURRENT_TIMESTAMP WHERE user_id = ?",
+                    (user["user_id"],)
+                )
+            conn.commit()
+
+            log_audit_event(user["user_id"], "AUTH_SUCCESS", "users", user["user_id"], f"Successful login for {user['email']}", client_ip, severity="INFO")
             del user["password_hash"]
             return user
-        return None
+        else:
+            cur.execute(
+                "UPDATE users SET failed_login_attempts = COALESCE(failed_login_attempts, 0) + 1 WHERE user_id = ?",
+                (user["user_id"],)
+            )
+            conn.commit()
+            log_audit_event(user["user_id"], "AUTH_FAILURE", "users", user["user_id"], f"Failed login attempt for {user['email']}", client_ip, severity="WARNING")
+            return None
     finally:
         conn.close()
 
@@ -335,6 +623,19 @@ def get_patient(patient_id: int) -> Optional[Dict[str, Any]]:
     finally:
         conn.close()
 
+def _next_available_patient_id(cur) -> int:
+    """Returns the smallest positive integer id >= 1 not currently in patients."""
+    cur.execute("SELECT id FROM patients ORDER BY id ASC")
+    expected = 1
+    for row in cur.fetchall():
+        pid = int(row[0])
+        if pid > expected:
+            return expected
+        if pid == expected:
+            expected += 1
+    return expected
+
+
 def save_complete_patient_data(
     user_id: int,
     patient_info: Dict[str, Any],
@@ -360,7 +661,9 @@ def save_complete_patient_data(
             patient_id = row["id"]
             cur.execute("""
                 UPDATE patients
-                SET name = ?, age = ?, gender = ?, weight = ?, height = ?, blood_group = ?, updated_at = CURRENT_TIMESTAMP
+                SET name = ?, age = ?, gender = ?, weight = ?, height = ?, blood_group = ?,
+                    kidney_condition = ?, liver_condition = ?, pregnancy_status = ?, lab_notes = ?,
+                    alcohol_use = ?, smoking_status = ?, supplements = ?, updated_at = CURRENT_TIMESTAMP
                 WHERE id = ?
             """, (
                 patient_info.get("name", "Patient"),
@@ -368,21 +671,41 @@ def save_complete_patient_data(
                 patient_info.get("gender", "Male"),
                 patient_info.get("weight", 70.0),
                 patient_info.get("height", 170.0),
-                patient_info.get("blood_group", "O+"),
+                patient_info.get("blood_group", "Unknown"),
+                patient_info.get("kidney_condition", "Unknown"),
+                patient_info.get("liver_condition", "Unknown"),
+                patient_info.get("pregnancy_status", "Not applicable"),
+                patient_info.get("lab_notes", ""),
+                patient_info.get("alcohol_use", "Unknown"),
+                patient_info.get("smoking_status", "Unknown"),
+                patient_info.get("supplements", ""),
                 patient_id
             ))
         else:
+            next_pid = _next_available_patient_id(cur)
             cur.execute("""
-                INSERT INTO patients (user_id, name, age, gender, weight, height, blood_group)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO patients (
+                    id, user_id, name, age, gender, weight, height, blood_group,
+                    kidney_condition, liver_condition, pregnancy_status, lab_notes,
+                    alcohol_use, smoking_status, supplements
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
+                next_pid,
                 user_id,
                 patient_info.get("name", "Patient"),
                 patient_info.get("age", 30),
                 patient_info.get("gender", "Male"),
                 patient_info.get("weight", 70.0),
                 patient_info.get("height", 170.0),
-                patient_info.get("blood_group", "O+")
+                patient_info.get("blood_group", "Unknown"),
+                patient_info.get("kidney_condition", "Unknown"),
+                patient_info.get("liver_condition", "Unknown"),
+                patient_info.get("pregnancy_status", "Not applicable"),
+                patient_info.get("lab_notes", ""),
+                patient_info.get("alcohol_use", "Unknown"),
+                patient_info.get("smoking_status", "Unknown"),
+                patient_info.get("supplements", ""),
             ))
             patient_id = cur.lastrowid
 
@@ -409,21 +732,29 @@ def save_complete_patient_data(
             if m_name:
                 cur.execute("""
                     INSERT INTO medications (
-                        patient_id, medicine_name, generic_name, strength, prescribed_dosage,
-                        actual_dosage, number_of_tablets, frequency, time_taken, duration,
-                        reason, expiry_date, relationship, is_active
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                        patient_id, medicine_name, generic_name, brand_name, active_ingredient,
+                        rxcui, verification_status, strength, prescribed_dosage,
+                        actual_dosage, number_of_tablets, route, frequency, time_taken, duration,
+                        start_date, food_timing, reason, expiry_date, relationship, is_active
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
                 """, (
                     patient_id,
                     m_name,
                     med.get("generic_name", m_name).strip(),
-                    med.get("strength", "Standard").strip(),
+                    (med.get("brand_name") or "").strip(),
+                    (med.get("active_ingredient") or med.get("generic_name") or m_name).strip(),
+                    med.get("rxcui"),
+                    med.get("verification_status", "Unverified"),
+                    med.get("strength", "").strip(),
                     med.get("prescribed_dosage", "").strip(),
                     med.get("actual_dosage", "").strip(),
                     float(med.get("number_of_tablets", 1.0)),
+                    med.get("route", "Oral"),
                     med.get("frequency", "Once daily").strip(),
                     med.get("time_taken", "Morning"),
                     med.get("duration", "Ongoing"),
+                    med.get("start_date", ""),
+                    med.get("food_timing", "Independent"),
                     med.get("reason", "").strip(),
                     med.get("expiry_date", ""),
                     med.get("relationship", "Prescribed")
@@ -452,14 +783,26 @@ def save_complete_patient_data(
             s_name = sym.get("symptom_name", "").strip()
             if s_name:
                 cur.execute("""
-                    INSERT INTO symptoms (patient_id, symptom_name, severity, time_started)
-                    VALUES (?, ?, ?, ?)
+                    INSERT INTO symptoms (
+                        patient_id, symptom_name, severity, time_started,
+                        duration, frequency, onset, progression, associated_symptoms, notes
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     patient_id,
                     s_name,
                     sym.get("severity", "Mild"),
-                    sym.get("time_started", "Recent")
+                    sym.get("time_started", sym.get("onset", "Recent")),
+                    sym.get("duration", ""),
+                    sym.get("frequency", ""),
+                    sym.get("onset", ""),
+                    sym.get("progression", ""),
+                    sym.get("associated_symptoms", ""),
+                    sym.get("notes", ""),
                 ))
+
+        # Invalidate previous risk assessments so outdated results are never shown as current
+        cur.execute("UPDATE risk_assessments SET status = 'outdated' WHERE patient_id = ?", (patient_id,))
 
         conn.commit()
         logger.info(f"Saved complete patient data for user {user_id}, patient {patient_id}")
@@ -539,11 +882,12 @@ def create_patient(
     conn = get_db_connection()
     try:
         cur = conn.cursor()
+        next_pid = _next_available_patient_id(cur)
         cur.execute("""
-            INSERT INTO patients (user_id, name, age, gender, weight, height, blood_group)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, (user_id, name, age, gender, weight, height, blood_group))
-        patient_id = cur.lastrowid
+            INSERT INTO patients (id, user_id, name, age, gender, weight, height, blood_group)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (next_pid, user_id, name, age, gender, weight, height, blood_group))
+        patient_id = next_pid
 
         if conditions:
             for c in conditions:
@@ -567,25 +911,84 @@ def add_medication(patient_id: int, med_data: Dict[str, Any]) -> int:
         cur = conn.cursor()
         cur.execute("""
             INSERT INTO medications (
-                patient_id, medicine_name, generic_name, strength, prescribed_dosage,
-                actual_dosage, number_of_tablets, frequency, duration, reason, relationship, is_active
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                patient_id, medicine_name, generic_name, brand_name, active_ingredient,
+                rxcui, verification_status, intake_method, original_input,
+                recognition_model_version, verification_evidence, med_status,
+                strength, prescribed_dosage, actual_dosage, number_of_tablets,
+                route, frequency, food_timing, duration, start_date, end_date,
+                instructions, reason, relationship, is_active, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, CURRENT_TIMESTAMP)
         """, (
             patient_id,
             med_data.get("medicine_name", ""),
             med_data.get("generic_name", ""),
-            med_data.get("strength", "Standard"),
-            med_data.get("prescribed_dosage", "Standard"),
-            med_data.get("actual_dosage", "Standard"),
+            med_data.get("brand_name", ""),
+            med_data.get("active_ingredient", med_data.get("generic_name", "")),
+            med_data.get("rxcui"),
+            med_data.get("verification_status", "Unverified"),
+            med_data.get("intake_method", "Manual"),
+            med_data.get("original_input", med_data.get("medicine_name", "")),
+            med_data.get("recognition_model_version", ""),
+            med_data.get("verification_evidence", ""),
+            med_data.get("med_status", "confirmed"),
+            med_data.get("strength", ""),
+            med_data.get("prescribed_dosage", ""),
+            med_data.get("actual_dosage", ""),
             float(med_data.get("number_of_tablets", 1.0)),
-            med_data.get("frequency", "Once daily"),
-            med_data.get("duration", "Ongoing"),
+            med_data.get("route", "Oral"),
+            med_data.get("frequency", ""),
+            med_data.get("food_timing", "Independent"),
+            med_data.get("duration", ""),
+            med_data.get("start_date", ""),
+            med_data.get("end_date", ""),
+            med_data.get("instructions", ""),
             med_data.get("reason", ""),
             med_data.get("relationship", "Prescribed")
         ))
         med_id = cur.lastrowid
+        cur.execute("UPDATE risk_assessments SET status = 'outdated' WHERE patient_id = ?", (patient_id,))
         conn.commit()
         return med_id
+    finally:
+        conn.close()
+
+
+def get_medications_for_user(user_id: int, include_archived: bool = False) -> List[Dict[str, Any]]:
+    """Retrieves medications strictly scoped to the authenticated user_id."""
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        q = """
+            SELECT m.* FROM medications m
+            JOIN patients p ON m.patient_id = p.id
+            WHERE p.user_id = ?
+        """
+        if not include_archived:
+            q += " AND m.is_active = 1"
+        q += " ORDER BY m.id DESC"
+        cur.execute(q, (user_id,))
+        return [dict(r) for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def archive_medication_for_user(med_id: int, user_id: int) -> bool:
+    """Archives a medication only if it belongs to the authenticated user_id."""
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT m.patient_id FROM medications m
+            JOIN patients p ON m.patient_id = p.id
+            WHERE m.id = ? AND p.user_id = ?
+        """, (med_id, user_id))
+        row = cur.fetchone()
+        if not row:
+            return False
+        cur.execute("UPDATE medications SET is_active = 0, med_status = 'archived', updated_at = CURRENT_TIMESTAMP WHERE id = ?", (med_id,))
+        cur.execute("UPDATE risk_assessments SET status = 'outdated' WHERE patient_id = ?", (row["patient_id"],))
+        conn.commit()
+        return True
     finally:
         conn.close()
 
@@ -600,28 +1003,65 @@ def get_all_patients() -> List[Dict[str, Any]]:
 
 # ----------------- Risk Assessment & History CRUD ----------------- #
 
+def mark_assessments_outdated(patient_id: int) -> None:
+    """Marks all previous assessments for a patient as outdated while preserving history."""
+    conn = get_db_connection()
+    try:
+        conn.execute("UPDATE risk_assessments SET status = 'outdated' WHERE patient_id = ?", (patient_id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def save_risk_assessment(
     patient_id: int,
     risk_level: str,
-    risk_score: float,
-    model_confidence: float,
-    top_factors: List[str],
+    risk_score: Optional[float],
+    model_confidence: Optional[float],
+    top_factors: List[Any],
     raw_features: Dict[str, Any],
     emergency_flag: int,
     interactions: List[Dict[str, Any]],
-    recommendations: List[Dict[str, Any]]
+    recommendations: List[Dict[str, Any]],
+    model_version: str = "2.0.0-noncircular",
+    dataset_versions: Optional[Dict[str, Any]] = None,
+    clinical_analysis: Optional[Dict[str, Any]] = None,
+    patient_snapshot: Optional[Dict[str, Any]] = None,
+    evidence: Optional[List[Dict[str, Any]]] = None,
+    unresolved: Optional[List[str]] = None,
+    overall_concern: Optional[str] = None,
+    completeness_pct: Optional[float] = None,
 ) -> int:
     conn = get_db_connection()
     try:
         cur = conn.cursor()
+        # Preserve history, mark prior current assessments as outdated
+        cur.execute("UPDATE risk_assessments SET status = 'outdated' WHERE patient_id = ?", (patient_id,))
+
         cur.execute("""
             INSERT INTO risk_assessments (
                 patient_id, risk_level, risk_score, model_confidence,
-                top_factors_json, raw_features_json, emergency_flag
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                top_factors_json, raw_features_json, emergency_flag,
+                status, model_version, dataset_versions_json,
+                clinical_analysis_json, patient_snapshot_json,
+                evidence_json, unresolved_json, overall_concern, completeness_pct
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'current', ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
-            patient_id, risk_level, risk_score, model_confidence,
-            json.dumps(top_factors), json.dumps(raw_features), emergency_flag
+            patient_id,
+            risk_level,
+            risk_score if risk_score is not None else 0.0,
+            model_confidence if model_confidence is not None else 0.0,
+            json.dumps(top_factors),
+            json.dumps(raw_features),
+            emergency_flag,
+            model_version,
+            json.dumps(dataset_versions or {}),
+            json.dumps(clinical_analysis or {}, default=str),
+            json.dumps(patient_snapshot or {}, default=str),
+            json.dumps(evidence or [], default=str),
+            json.dumps(unresolved or []),
+            overall_concern or risk_level,
+            completeness_pct,
         ))
         assessment_id = cur.lastrowid
 
@@ -661,21 +1101,26 @@ def get_assessment_history(patient_id: Optional[int] = None) -> List[Dict[str, A
                 FROM risk_assessments r
                 JOIN patients p ON r.patient_id = p.id
                 WHERE r.patient_id = ?
-                ORDER BY r.created_at DESC
+                ORDER BY r.created_at DESC, r.id DESC
             """, (patient_id,))
         else:
             cur.execute("""
                 SELECT r.*, p.name as patient_name
                 FROM risk_assessments r
                 JOIN patients p ON r.patient_id = p.id
-                ORDER BY r.created_at DESC
+                ORDER BY r.created_at DESC, r.id DESC
             """)
         rows = cur.fetchall()
         results = []
         for r in rows:
             d = dict(r)
-            d["top_factors"] = json.loads(d["top_factors_json"]) if d["top_factors_json"] else []
-            d["raw_features"] = json.loads(d["raw_features_json"]) if d["raw_features_json"] else {}
+            d["top_factors"] = json.loads(d["top_factors_json"]) if d.get("top_factors_json") else []
+            d["raw_features"] = json.loads(d["raw_features_json"]) if d.get("raw_features_json") else {}
+            d["clinical_analysis"] = json.loads(d["clinical_analysis_json"]) if d.get("clinical_analysis_json") else {}
+            d["patient_snapshot"] = json.loads(d["patient_snapshot_json"]) if d.get("patient_snapshot_json") else {}
+            d["dataset_versions"] = json.loads(d["dataset_versions_json"]) if d.get("dataset_versions_json") else {}
+            d["evidence"] = json.loads(d["evidence_json"]) if d.get("evidence_json") else []
+            d["unresolved"] = json.loads(d["unresolved_json"]) if d.get("unresolved_json") else []
             results.append(d)
         return results
     finally:
@@ -746,33 +1191,49 @@ def update_medication(med_id: int, med_data: Dict[str, Any]) -> bool:
     conn = get_db_connection()
     try:
         cur = conn.cursor()
+        cur.execute("SELECT * FROM medications WHERE id = ?", (med_id,))
+        m_row = cur.fetchone()
+        if not m_row:
+            return False
+        cur_m = dict(m_row)
+        merged_freq = med_data.get("frequency", cur_m.get("frequency") or "")
+        merged_dose = med_data.get("prescribed_dosage", cur_m.get("prescribed_dosage") or "")
+        default_status = "confirmed" if str(merged_freq).strip() else (cur_m.get("med_status") or "draft")
         cur.execute("""
             UPDATE medications
-            SET medicine_name = ?, generic_name = ?, strength = ?, prescribed_dosage = ?,
-                actual_dosage = ?, number_of_tablets = ?, dosage_unit = ?, route = ?,
+            SET medicine_name = ?, generic_name = ?, brand_name = ?, active_ingredient = ?,
+                rxcui = ?, verification_status = ?, med_status = ?,
+                strength = ?, prescribed_dosage = ?, actual_dosage = ?,
+                number_of_tablets = ?, dosage_unit = ?, route = ?,
                 frequency = ?, time_taken = ?, duration = ?, start_date = ?, end_date = ?,
-                food_timing = ?, is_prn = ?, instructions = ?, reason = ?
+                food_timing = ?, is_prn = ?, instructions = ?, reason = ?, updated_at = CURRENT_TIMESTAMP
             WHERE id = ?
         """, (
-            med_data.get("medicine_name", ""),
-            med_data.get("generic_name", ""),
-            med_data.get("strength", "Standard"),
-            med_data.get("prescribed_dosage", "Standard"),
-            med_data.get("actual_dosage", "Standard"),
-            float(med_data.get("number_of_tablets", 1.0)),
-            med_data.get("dosage_unit", "mg"),
-            med_data.get("route", "Oral"),
-            med_data.get("frequency", "Once daily"),
-            med_data.get("time_taken", "Morning"),
-            med_data.get("duration", "Ongoing"),
-            med_data.get("start_date"),
-            med_data.get("end_date"),
-            med_data.get("food_timing", "Independent"),
-            1 if med_data.get("is_prn") else 0,
-            med_data.get("instructions", ""),
-            med_data.get("reason", ""),
+            med_data.get("medicine_name", cur_m.get("medicine_name") or ""),
+            med_data.get("generic_name", cur_m.get("generic_name") or ""),
+            med_data.get("brand_name", cur_m.get("brand_name") or ""),
+            med_data.get("active_ingredient", cur_m.get("active_ingredient") or cur_m.get("generic_name") or ""),
+            med_data.get("rxcui", cur_m.get("rxcui")),
+            med_data.get("verification_status", cur_m.get("verification_status") or "Unverified"),
+            med_data.get("med_status", default_status),
+            med_data.get("strength", cur_m.get("strength") or ""),
+            merged_dose,
+            med_data.get("actual_dosage", cur_m.get("actual_dosage") or merged_dose or ""),
+            float(med_data.get("number_of_tablets", cur_m.get("number_of_tablets") or 1.0)),
+            med_data.get("dosage_unit", cur_m.get("dosage_unit") or "mg"),
+            med_data.get("route", cur_m.get("route") or "Oral"),
+            merged_freq,
+            med_data.get("time_taken", cur_m.get("time_taken")),
+            med_data.get("duration", cur_m.get("duration") or ""),
+            med_data.get("start_date", cur_m.get("start_date")),
+            med_data.get("end_date", cur_m.get("end_date")),
+            med_data.get("food_timing", cur_m.get("food_timing") or "Independent"),
+            1 if med_data.get("is_prn", cur_m.get("is_prn")) else 0,
+            med_data.get("instructions", cur_m.get("instructions") or ""),
+            med_data.get("reason", cur_m.get("reason") or ""),
             med_id
         ))
+        cur.execute("UPDATE risk_assessments SET status = 'outdated' WHERE patient_id = ?", (cur_m["patient_id"],))
         conn.commit()
         return True
     except Exception as e:
@@ -785,7 +1246,11 @@ def delete_medication(med_id: int) -> bool:
     conn = get_db_connection()
     try:
         cur = conn.cursor()
+        cur.execute("SELECT patient_id FROM medications WHERE id = ?", (med_id,))
+        m_row = cur.fetchone()
         cur.execute("DELETE FROM medications WHERE id = ?", (med_id,))
+        if m_row:
+            cur.execute("UPDATE risk_assessments SET status = 'outdated' WHERE patient_id = ?", (m_row["patient_id"],))
         conn.commit()
         return True
     except Exception as e:
@@ -796,6 +1261,87 @@ def delete_medication(med_id: int) -> bool:
 
 # ----------------- Medication Schedules & Doses ----------------- #
 
+def _compute_utc_timestamp_iso(date_str: str, time_str: str, tz_name: str = "UTC") -> str:
+    """Converts local date ('YYYY-MM-DD') and time ('HH:MM') in tz_name to canonical UTC ISO string."""
+    import datetime as _dt
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo(tz_name or "UTC")
+    except Exception:
+        tz = _dt.timezone.utc
+    try:
+        d_part = _dt.date.fromisoformat(str(date_str)[:10])
+        hh, mm = [int(x) for x in str(time_str or "08:00").split(":")[:2]]
+        local_dt = _dt.datetime(d_part.year, d_part.month, d_part.day, hh, mm, tzinfo=tz)
+        utc_dt = local_dt.astimezone(_dt.timezone.utc)
+        return utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    except Exception:
+        return f"{date_str}T{time_str or '08:00'}:00Z"
+
+
+def _expand_dated_doses(
+    doses: List[Dict[str, Any]],
+    tz_name: str = "UTC",
+    horizon_days: int = 1,
+    base_date: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Expands template doses into dated occurrences over [base_date, base_date + horizon_days - 1]
+    unless doses already specify scheduled_date. Skips PRN-only items without fixed timing.
+    """
+    import datetime as _dt
+    if not doses:
+        return []
+    if all(d.get("scheduled_date") for d in doses):
+        out = []
+        for d in doses:
+            item = dict(d)
+            item["timezone"] = item.get("timezone") or tz_name or "UTC"
+            if not item.get("scheduled_timestamp_utc"):
+                item["scheduled_timestamp_utc"] = _compute_utc_timestamp_iso(
+                    item["scheduled_date"], item.get("scheduled_time", "08:00"), item["timezone"]
+                )
+            out.append(item)
+        return out
+
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo(tz_name or "UTC")
+    except Exception:
+        tz = _dt.timezone.utc
+
+    start_day = _dt.date.fromisoformat(str(base_date)[:10]) if base_date else _dt.datetime.now(tz).date()
+    expanded = []
+    for offset in range(max(1, int(horizon_days))):
+        day_obj = start_day + _dt.timedelta(days=offset)
+        day_str = day_obj.isoformat()
+        for d in doses:
+            if d.get("is_prn"):
+                continue
+            s_date = d.get("start_date")
+            e_date = d.get("end_date")
+            if s_date:
+                try:
+                    if day_obj < _dt.date.fromisoformat(str(s_date)[:10]):
+                        continue
+                except Exception:
+                    pass
+            if e_date:
+                try:
+                    if day_obj > _dt.date.fromisoformat(str(e_date)[:10]):
+                        continue
+                except Exception:
+                    pass
+            item = dict(d)
+            item["scheduled_date"] = d.get("scheduled_date") or day_str
+            item["timezone"] = item.get("timezone") or tz_name or "UTC"
+            item["scheduled_timestamp_utc"] = _compute_utc_timestamp_iso(
+                item["scheduled_date"], item.get("scheduled_time", "08:00"), item["timezone"]
+            )
+            expanded.append(item)
+    return expanded
+
+
 def create_or_update_schedule(
     patient_id: int,
     user_id: int,
@@ -803,40 +1349,112 @@ def create_or_update_schedule(
     status: str,
     schedule_data_json: str,
     conflict_warnings_json: str,
-    doses: List[Dict[str, Any]]
+    doses: List[Dict[str, Any]],
+    horizon_days: int = 1,
+    base_date: Optional[str] = None,
 ) -> int:
+    # Enforce safety barrier: block activation if serious unresolved conflicts or blocked outcome exist
+    if status in ("active", "confirmed"):
+        if conflict_warnings_json:
+            try:
+                conflicts = json.loads(conflict_warnings_json) if isinstance(conflict_warnings_json, str) else conflict_warnings_json
+                if isinstance(conflicts, list):
+                    for c in conflicts:
+                        if not isinstance(c, dict):
+                            continue
+                        cls = c.get("classification", "")
+                        sev = str(c.get("severity", "")).lower()
+                        # Allow TIME_RESOLVABLE rules that were satisfied; block CONTRAINDICATED / NON_TIME_RESOLVABLE / Major / Critical
+                        if cls in ("CONTRAINDICATED", "NON_TIME_RESOLVABLE") or (cls != "TIME_RESOLVABLE" and sev in ("major", "critical")):
+                            raise ValueError("Cannot activate or confirm a schedule containing unresolved serious clinical conflicts.")
+            except ValueError:
+                raise
+            except Exception:
+                pass
+        if schedule_data_json:
+            try:
+                sdata = json.loads(schedule_data_json) if isinstance(schedule_data_json, str) else schedule_data_json
+                if isinstance(sdata, dict):
+                    if sdata.get("auto_activate_allowed") is False or sdata.get("outcome") in ("CLINICAL_REVIEW_REQUIRED", "PARTIALLY_SCHEDULABLE", "INSUFFICIENT_INFORMATION"):
+                        raise ValueError("Cannot activate schedule: clinical review or additional information is required first.")
+            except ValueError:
+                raise
+            except Exception:
+                pass
+
     conn = get_db_connection()
     try:
         cur = conn.cursor()
+        cur.execute("SELECT timezone FROM patients WHERE id = ?", (patient_id,))
+        prow = cur.fetchone()
+        tz_name = (prow["timezone"] if prow and prow["timezone"] else None) or "UTC"
+
         cur.execute("""
-            SELECT id FROM medication_schedules
-            WHERE patient_id = ? AND status IN ('active', 'proposed', 'confirmed')
+            SELECT id, COALESCE(version, 1) AS version FROM medication_schedules
+            WHERE patient_id = ? AND status IN ('active', 'proposed', 'confirmed', 'reassessment_required')
             ORDER BY id DESC LIMIT 1
         """, (patient_id,))
         row = cur.fetchone()
         if row:
             schedule_id = row["id"]
+            new_version = int(row["version"] or 1) + 1
             cur.execute("""
                 UPDATE medication_schedules
-                SET schedule_name = ?, status = ?, schedule_data_json = ?, conflict_warnings_json = ?, confirmed_at = CURRENT_TIMESTAMP
+                SET schedule_name = ?, status = ?, version = ?, needs_reassessment = 0,
+                    schedule_data_json = ?, conflict_warnings_json = ?,
+                    confirmed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
                 WHERE id = ?
-            """, (schedule_name, status, schedule_data_json, conflict_warnings_json, schedule_id))
-            cur.execute("DELETE FROM scheduled_doses WHERE schedule_id = ?", (schedule_id,))
-        else:
+            """, (schedule_name, status, new_version, schedule_data_json, conflict_warnings_json, schedule_id))
+
+            # Cancel obsolete pending/snoozed/retry reminders for this schedule
             cur.execute("""
-                INSERT INTO medication_schedules (patient_id, user_id, schedule_name, status, schedule_data_json, conflict_warnings_json, confirmed_at)
-                VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                UPDATE reminder_notifications
+                SET delivery_status = 'cancelled', error_message = 'Superseded by schedule update'
+                WHERE schedule_id = ? AND delivery_status IN ('pending', 'due', 'snoozed', 'retry_scheduled')
+            """, (schedule_id,))
+
+            # Preserve completed ('taken', 'missed') dose occurrences; remove only pending ('scheduled', 'snoozed')
+            cur.execute("""
+                DELETE FROM scheduled_doses
+                WHERE schedule_id = ? AND status IN ('scheduled', 'snoozed')
+            """, (schedule_id,))
+        else:
+            new_version = 1
+            cur.execute("""
+                INSERT INTO medication_schedules (
+                    patient_id, user_id, schedule_name, status, version, needs_reassessment,
+                    schedule_data_json, conflict_warnings_json, confirmed_at, updated_at
+                ) VALUES (?, ?, ?, ?, 1, 0, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
             """, (patient_id, user_id, schedule_name, status, schedule_data_json, conflict_warnings_json))
             schedule_id = cur.lastrowid
 
-        for d in doses:
+        dated_doses = _expand_dated_doses(doses, tz_name=tz_name, horizon_days=horizon_days, base_date=base_date)
+
+        # Avoid duplicating an already-completed dose occurrence on the same date & time
+        cur.execute("""
+            SELECT medicine_name, scheduled_date, scheduled_time
+            FROM scheduled_doses
+            WHERE schedule_id = ? AND status IN ('taken', 'missed')
+        """, (schedule_id,))
+        completed_keys = {
+            (r["medicine_name"].lower(), str(r["scheduled_date"] or ""), str(r["scheduled_time"]))
+            for r in cur.fetchall()
+        }
+
+        inserted_doses = []
+        for d in dated_doses:
+            d_key = (d.get("medicine_name", "").strip().lower(), str(d.get("scheduled_date") or ""), d.get("scheduled_time", "08:00").strip())
+            if d_key in completed_keys:
+                continue
             cur.execute("""
                 INSERT INTO scheduled_doses (
-                    schedule_id, patient_id, medication_id, medicine_name, dose_amount,
-                    dose_unit, scheduled_time, scheduled_date, instructions, meal_relation, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    schedule_id, schedule_version, patient_id, medication_id, medicine_name, dose_amount,
+                    dose_unit, scheduled_time, scheduled_date, scheduled_timestamp_utc, timezone,
+                    instructions, meal_relation, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 schedule_id,
+                new_version,
                 patient_id,
                 d.get("medication_id"),
                 d.get("medicine_name", "").strip(),
@@ -844,13 +1462,52 @@ def create_or_update_schedule(
                 d.get("dose_unit", "mg").strip(),
                 d.get("scheduled_time", "08:00").strip(),
                 d.get("scheduled_date"),
+                d.get("scheduled_timestamp_utc"),
+                d.get("timezone", tz_name),
                 d.get("instructions", "").strip(),
                 d.get("meal_relation", "With meal").strip(),
                 d.get("status", "scheduled")
             ))
+            inserted_doses.append((cur.lastrowid, d))
+
+        # Automatically generate reminder events when schedule is active/confirmed
+        if status in ("active", "confirmed") and inserted_doses:
+            cur.execute("SELECT * FROM reminder_preferences WHERE user_id = ?", (user_id,))
+            prow_pref = cur.fetchone()
+            pref = dict(prow_pref) if prow_pref else {"in_app_enabled": 1, "email_enabled": 0, "reminder_lead_minutes": 0, "cat_medication_reminders": 1}
+            lead_mins = int(pref.get("reminder_lead_minutes") or 0)
+            cat_enabled = bool(pref.get("cat_medication_reminders", 1))
+            if cat_enabled:
+                import datetime as _dt
+                cur.execute("SELECT COALESCE(email_verified, 0) AS email_verified FROM users WHERE user_id = ?", (user_id,))
+                u_row = cur.fetchone()
+                email_ok = bool(pref.get("email_enabled", 0)) and bool(u_row and u_row["email_verified"])
+                channels = []
+                if pref.get("in_app_enabled", 1):
+                    channels.append("in_app")
+                if email_ok:
+                    channels.append("email")
+                for dose_id, d in inserted_doses:
+                    ts_utc = d.get("scheduled_timestamp_utc")
+                    if not ts_utc:
+                        continue
+                    try:
+                        dt_utc = _dt.datetime.fromisoformat(ts_utc.replace("Z", "+00:00"))
+                        remind_dt = dt_utc - _dt.timedelta(minutes=lead_mins)
+                        remind_iso = remind_dt.astimezone(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    except Exception:
+                        remind_iso = ts_utc
+                    for ch in channels:
+                        idem = f"dose:{dose_id}:v{new_version}:{ch}:due"
+                        cur.execute("""
+                            INSERT OR IGNORE INTO reminder_notifications (
+                                scheduled_dose_id, schedule_id, schedule_version, user_id, patient_id,
+                                channel, event_type, idempotency_key, scheduled_for, delivery_status
+                            ) VALUES (?, ?, ?, ?, ?, ?, 'dose_due', ?, ?, 'pending')
+                        """, (dose_id, schedule_id, new_version, user_id, patient_id, ch, idem, remind_iso))
 
         conn.commit()
-        logger.info(f"Saved medication schedule {schedule_id} with {len(doses)} doses for patient {patient_id}")
+        logger.info(f"Saved medication schedule {schedule_id} (v{new_version}) with {len(inserted_doses)} dated doses for patient {patient_id}")
         return schedule_id
     except Exception as e:
         logger.error(f"Error creating/updating schedule: {e}")
@@ -888,33 +1545,91 @@ def get_scheduled_doses(
     conn = get_db_connection()
     try:
         cur = conn.cursor()
-        if schedule_id:
-            cur.execute("SELECT * FROM scheduled_doses WHERE schedule_id = ? ORDER BY scheduled_time ASC", (schedule_id,))
-        elif patient_id:
-            cur.execute("SELECT * FROM scheduled_doses WHERE patient_id = ? ORDER BY scheduled_time ASC", (patient_id,))
-        else:
-            cur.execute("SELECT * FROM scheduled_doses ORDER BY scheduled_time ASC")
-        return [dict(r) for r in cur.fetchall()]
+        clauses = ["status != 'cancelled'"]
+        params: List[Any] = []
+        if schedule_id is not None:
+            clauses.append("schedule_id = ?")
+            params.append(schedule_id)
+        if patient_id is not None:
+            clauses.append("patient_id = ?")
+            params.append(patient_id)
+        if date_str:
+            clauses.append("(scheduled_date = ? OR scheduled_date IS NULL)")
+            params.append(date_str)
+        where_sql = " AND ".join(clauses)
+        cur.execute(
+            f"SELECT * FROM scheduled_doses WHERE {where_sql} ORDER BY COALESCE(scheduled_date, '') ASC, scheduled_time ASC",
+            tuple(params),
+        )
+        rows = [dict(r) for r in cur.fetchall()]
+        if date_str and any(r.get("scheduled_date") == date_str for r in rows):
+            rows = [r for r in rows if r.get("scheduled_date") == date_str]
+        return rows
     finally:
         conn.close()
 
-def update_dose_status(dose_id: int, status: str, notes: Optional[str] = None) -> bool:
+def update_dose_status(
+    dose_id: int,
+    status: str,
+    notes: Optional[str] = None,
+    patient_id: Optional[int] = None,
+    snoozed_until: Optional[str] = None,
+) -> bool:
     conn = get_db_connection()
     try:
         cur = conn.cursor()
-        cur.execute("""
-            UPDATE scheduled_doses
-            SET status = ?, updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-        """, (status, dose_id))
-
-        cur.execute("SELECT patient_id, medicine_name, scheduled_time FROM scheduled_doses WHERE id = ?", (dose_id,))
+        cur.execute("SELECT id, patient_id, medicine_name, scheduled_time FROM scheduled_doses WHERE id = ?", (dose_id,))
         d_row = cur.fetchone()
-        if d_row:
+        if not d_row:
+            return False
+        if patient_id is not None and int(d_row["patient_id"]) != int(patient_id):
+            logger.warning(f"Ownership check blocked dose update: dose {dose_id} belongs to patient {d_row['patient_id']}, requested by {patient_id}")
+            return False
+
+        if status == "taken":
             cur.execute("""
-                INSERT INTO medication_adherence (scheduled_dose_id, patient_id, medicine_name, scheduled_time, action, notes)
-                VALUES (?, ?, ?, ?, ?, ?)
-            """, (dose_id, d_row["patient_id"], d_row["medicine_name"], d_row["scheduled_time"], status, notes or f"Dose marked as {status}"))
+                UPDATE scheduled_doses
+                SET status = 'taken', taken_at = CURRENT_TIMESTAMP, snoozed_until = NULL, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+            """, (dose_id,))
+            cur.execute("""
+                UPDATE reminder_notifications
+                SET delivery_status = 'cancelled', error_message = 'Dose marked as taken'
+                WHERE scheduled_dose_id = ? AND delivery_status IN ('pending', 'due', 'snoozed', 'retry_scheduled')
+            """, (dose_id,))
+        elif status == "missed":
+            cur.execute("""
+                UPDATE scheduled_doses
+                SET status = 'missed', snoozed_until = NULL, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+            """, (dose_id,))
+            cur.execute("""
+                UPDATE reminder_notifications
+                SET delivery_status = 'cancelled', error_message = 'Dose marked as missed'
+                WHERE scheduled_dose_id = ? AND delivery_status IN ('pending', 'due', 'snoozed', 'retry_scheduled')
+            """, (dose_id,))
+        elif status == "snoozed":
+            cur.execute("""
+                UPDATE scheduled_doses
+                SET status = 'snoozed', snoozed_until = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+            """, (snoozed_until, dose_id))
+            cur.execute("""
+                UPDATE reminder_notifications
+                SET delivery_status = 'cancelled', snoozed_until = ?, error_message = 'Superseded by patient snooze'
+                WHERE scheduled_dose_id = ? AND delivery_status IN ('pending', 'due', 'retry_scheduled')
+            """, (snoozed_until, dose_id))
+        else:
+            cur.execute("""
+                UPDATE scheduled_doses
+                SET status = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+            """, (status, dose_id))
+
+        cur.execute("""
+            INSERT INTO medication_adherence (scheduled_dose_id, patient_id, medicine_name, scheduled_time, action, notes)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (dose_id, d_row["patient_id"], d_row["medicine_name"], d_row["scheduled_time"], status, notes or f"Dose marked as {status}"))
 
         conn.commit()
         return True
@@ -951,10 +1666,71 @@ def get_adherence_records(patient_id: int, limit: int = 50) -> List[Dict[str, An
     finally:
         conn.close()
 
-def get_adherence_stats(patient_id: int) -> Dict[str, Any]:
+def get_adherence_stats(patient_id: int, days: Optional[int] = None) -> Dict[str, Any]:
+    """
+    Computes medication adherence from persistent dated dose occurrences (excluding cancelled/skipped
+    and future doses after current UTC timestamp), falling back to medication_adherence logs if no
+    eligible scheduled doses exist yet.
+    """
+    import datetime as _dt
+    now_utc = _dt.datetime.now(_dt.timezone.utc)
+    now_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    cutoff_date = (now_utc - _dt.timedelta(days=days)).date().isoformat() if days else None
+
     conn = get_db_connection()
     try:
         cur = conn.cursor()
+        clauses = ["patient_id = ?", "status NOT IN ('cancelled', 'skipped')"]
+        params: List[Any] = [patient_id]
+        if cutoff_date:
+            clauses.append("COALESCE(scheduled_date, date(created_at)) >= ?")
+            params.append(cutoff_date)
+        cur.execute(f"SELECT * FROM scheduled_doses WHERE {' AND '.join(clauses)}", tuple(params))
+        dose_rows = [dict(r) for r in cur.fetchall()]
+
+        eligible = []
+        upcoming_count = 0
+        for d in dose_rows:
+            ts_utc = d.get("scheduled_timestamp_utc")
+            st = d.get("status", "scheduled")
+            if st in ("taken", "missed"):
+                eligible.append(d)
+            elif ts_utc and ts_utc <= now_iso:
+                eligible.append(d)
+            elif not ts_utc:
+                eligible.append(d)
+            else:
+                upcoming_count += 1
+
+        if eligible:
+            taken = sum(1 for d in eligible if d.get("status") == "taken")
+            missed = sum(1 for d in eligible if d.get("status") == "missed")
+            snoozed = sum(1 for d in eligible if d.get("status") == "snoozed")
+            overdue = sum(1 for d in eligible if d.get("status") == "scheduled")
+            total = len(eligible)
+            rate = round((taken / total * 100.0), 1) if total > 0 else 100.0
+            by_med: Dict[str, Dict[str, int]] = {}
+            for d in eligible:
+                mname = d.get("medicine_name") or "Unknown"
+                entry = by_med.setdefault(mname, {"total": 0, "taken": 0, "missed": 0, "overdue": 0})
+                entry["total"] += 1
+                if d.get("status") == "taken":
+                    entry["taken"] += 1
+                elif d.get("status") == "missed":
+                    entry["missed"] += 1
+                elif d.get("status") in ("scheduled", "snoozed"):
+                    entry["overdue"] += 1
+            return {
+                "total": total,
+                "taken": taken,
+                "missed": missed,
+                "snoozed": snoozed,
+                "overdue": overdue,
+                "upcoming": upcoming_count,
+                "adherence_rate": rate,
+                "by_medicine": by_med,
+            }
+
         cur.execute("SELECT COUNT(*) FROM medication_adherence WHERE patient_id = ?", (patient_id,))
         total = cur.fetchone()[0]
         cur.execute("SELECT COUNT(*) FROM medication_adherence WHERE patient_id = ? AND action = 'taken'", (patient_id,))
@@ -969,7 +1745,10 @@ def get_adherence_stats(patient_id: int) -> Dict[str, Any]:
             "taken": taken,
             "missed": missed,
             "snoozed": snoozed,
-            "adherence_rate": rate
+            "overdue": 0,
+            "upcoming": upcoming_count,
+            "adherence_rate": rate,
+            "by_medicine": {},
         }
     finally:
         conn.close()
@@ -990,14 +1769,31 @@ def get_reminder_preferences(user_id: int) -> Dict[str, Any]:
             VALUES (?, 1, 0, 1, 1, 0)
         """, (user_id,))
         conn.commit()
-        return {
+        cur.execute("SELECT * FROM reminder_preferences WHERE user_id = ?", (user_id,))
+        row = cur.fetchone()
+        return dict(row) if row else {
             "user_id": user_id,
             "in_app_enabled": 1,
             "email_enabled": 0,
             "email_address": "",
             "browser_enabled": 1,
             "sound_enabled": 1,
-            "reminder_lead_minutes": 0
+            "reminder_lead_minutes": 0,
+            "timezone": "UTC",
+            "preferred_language": "en",
+            "quiet_hours_enabled": 0,
+            "quiet_hours_start": "22:00",
+            "quiet_hours_end": "07:00",
+            "reminder_frequency": "standard",
+            "missed_dose_followup_enabled": 1,
+            "default_snooze_minutes": 15,
+            "email_privacy_mode": "private",
+            "cat_medication_reminders": 1,
+            "cat_clinical_alerts": 1,
+            "cat_schedule_updates": 1,
+            "cat_health_assessments": 1,
+            "cat_refill_reminders": 1,
+            "cat_account_notifications": 1,
         }
     finally:
         conn.close()
@@ -1009,7 +1805,22 @@ def save_reminder_preferences(
     email_address: str = "",
     browser_enabled: bool = True,
     sound_enabled: bool = True,
-    reminder_lead_minutes: int = 0
+    reminder_lead_minutes: int = 0,
+    timezone: str = "UTC",
+    preferred_language: str = "en",
+    quiet_hours_enabled: bool = False,
+    quiet_hours_start: str = "22:00",
+    quiet_hours_end: str = "07:00",
+    reminder_frequency: str = "standard",
+    missed_dose_followup_enabled: bool = True,
+    default_snooze_minutes: int = 15,
+    email_privacy_mode: str = "private",
+    cat_medication_reminders: bool = True,
+    cat_clinical_alerts: bool = True,
+    cat_schedule_updates: bool = True,
+    cat_health_assessments: bool = True,
+    cat_refill_reminders: bool = True,
+    cat_account_notifications: bool = True,
 ) -> bool:
     conn = get_db_connection()
     try:
@@ -1017,8 +1828,13 @@ def save_reminder_preferences(
         cur.execute("""
             INSERT INTO reminder_preferences (
                 user_id, in_app_enabled, email_enabled, email_address,
-                browser_enabled, sound_enabled, reminder_lead_minutes, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                browser_enabled, sound_enabled, reminder_lead_minutes,
+                timezone, preferred_language, quiet_hours_enabled, quiet_hours_start, quiet_hours_end,
+                reminder_frequency, missed_dose_followup_enabled, default_snooze_minutes, email_privacy_mode,
+                cat_medication_reminders, cat_clinical_alerts, cat_schedule_updates,
+                cat_health_assessments, cat_refill_reminders, cat_account_notifications,
+                updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
             ON CONFLICT(user_id) DO UPDATE SET
                 in_app_enabled = excluded.in_app_enabled,
                 email_enabled = excluded.email_enabled,
@@ -1026,15 +1842,45 @@ def save_reminder_preferences(
                 browser_enabled = excluded.browser_enabled,
                 sound_enabled = excluded.sound_enabled,
                 reminder_lead_minutes = excluded.reminder_lead_minutes,
+                timezone = excluded.timezone,
+                preferred_language = excluded.preferred_language,
+                quiet_hours_enabled = excluded.quiet_hours_enabled,
+                quiet_hours_start = excluded.quiet_hours_start,
+                quiet_hours_end = excluded.quiet_hours_end,
+                reminder_frequency = excluded.reminder_frequency,
+                missed_dose_followup_enabled = excluded.missed_dose_followup_enabled,
+                default_snooze_minutes = excluded.default_snooze_minutes,
+                email_privacy_mode = excluded.email_privacy_mode,
+                cat_medication_reminders = excluded.cat_medication_reminders,
+                cat_clinical_alerts = excluded.cat_clinical_alerts,
+                cat_schedule_updates = excluded.cat_schedule_updates,
+                cat_health_assessments = excluded.cat_health_assessments,
+                cat_refill_reminders = excluded.cat_refill_reminders,
+                cat_account_notifications = excluded.cat_account_notifications,
                 updated_at = CURRENT_TIMESTAMP
         """, (
             user_id,
             1 if in_app_enabled else 0,
             1 if email_enabled else 0,
-            email_address.strip(),
+            (email_address or "").strip(),
             1 if browser_enabled else 0,
             1 if sound_enabled else 0,
-            reminder_lead_minutes
+            int(reminder_lead_minutes),
+            (timezone or "UTC").strip(),
+            (preferred_language or "en").strip(),
+            1 if quiet_hours_enabled else 0,
+            (quiet_hours_start or "22:00").strip(),
+            (quiet_hours_end or "07:00").strip(),
+            (reminder_frequency or "standard").strip(),
+            1 if missed_dose_followup_enabled else 0,
+            int(default_snooze_minutes),
+            (email_privacy_mode or "private").strip(),
+            1 if cat_medication_reminders else 0,
+            1 if cat_clinical_alerts else 0,
+            1 if cat_schedule_updates else 0,
+            1 if cat_health_assessments else 0,
+            1 if cat_refill_reminders else 0,
+            1 if cat_account_notifications else 0,
         ))
         conn.commit()
         return True
@@ -1049,59 +1895,80 @@ def create_reminder_notification(
     user_id: int,
     patient_id: int,
     channel: str,
-    scheduled_for: str
+    scheduled_for: str,
+    schedule_id: Optional[int] = None,
+    schedule_version: int = 1,
+    event_type: str = "dose_due",
+    idempotency_key: Optional[str] = None,
 ) -> int:
     conn = get_db_connection()
     try:
         cur = conn.cursor()
+        idem = idempotency_key or f"dose:{scheduled_dose_id}:v{schedule_version}:{channel}:{event_type}:{scheduled_for}"
         cur.execute("""
-            INSERT INTO reminder_notifications (scheduled_dose_id, user_id, patient_id, channel, scheduled_for, delivery_status)
-            VALUES (?, ?, ?, ?, ?, 'pending')
-        """, (scheduled_dose_id, user_id, patient_id, channel, scheduled_for))
+            INSERT OR IGNORE INTO reminder_notifications (
+                scheduled_dose_id, schedule_id, schedule_version, user_id, patient_id,
+                channel, event_type, idempotency_key, scheduled_for, delivery_status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+        """, (scheduled_dose_id, schedule_id, schedule_version, user_id, patient_id, channel, event_type, idem, scheduled_for))
         conn.commit()
-        return cur.lastrowid
+        if cur.lastrowid:
+            return cur.lastrowid
+        cur.execute("SELECT id FROM reminder_notifications WHERE idempotency_key = ?", (idem,))
+        row = cur.fetchone()
+        return int(row["id"]) if row else 0
     finally:
         conn.close()
 
-def get_due_notifications() -> List[Dict[str, Any]]:
+def get_due_notifications(now_utc_iso: Optional[str] = None) -> List[Dict[str, Any]]:
+    import datetime as _dt
+    cutoff = now_utc_iso or _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     conn = get_db_connection()
     try:
         cur = conn.cursor()
         cur.execute("""
-            SELECT n.*, d.medicine_name, d.dose_amount, d.scheduled_time, d.instructions, u.email as user_email
+            SELECT n.*, d.medicine_name, d.dose_amount, d.scheduled_time, d.scheduled_date,
+                   d.instructions, d.meal_relation, d.status AS dose_status,
+                   u.email AS user_email, COALESCE(u.email_verified, 0) AS email_verified
             FROM reminder_notifications n
             JOIN scheduled_doses d ON n.scheduled_dose_id = d.id
             JOIN users u ON n.user_id = u.user_id
-            WHERE n.delivery_status = 'pending'
+            WHERE (
+                (n.delivery_status IN ('pending', 'snoozed') AND n.scheduled_for <= ?)
+                OR (n.delivery_status = 'retry_scheduled' AND COALESCE(n.next_retry_at, n.scheduled_for) <= ?)
+            )
+              AND d.status IN ('scheduled', 'snoozed')
             ORDER BY n.scheduled_for ASC
-        """)
+        """, (cutoff, cutoff))
         return [dict(r) for r in cur.fetchall()]
     finally:
         conn.close()
 
-def mark_notification_sent(notification_id: int) -> bool:
+def mark_notification_sent(notification_id: int, status: str = "sent") -> bool:
     conn = get_db_connection()
     try:
         cur = conn.cursor()
         cur.execute("""
             UPDATE reminder_notifications
-            SET delivery_status = 'sent', sent_at = CURRENT_TIMESTAMP
+            SET delivery_status = ?, sent_at = CURRENT_TIMESTAMP, claimed_by = NULL
             WHERE id = ?
-        """, (notification_id,))
+        """, (status, notification_id))
         conn.commit()
         return True
     finally:
         conn.close()
 
-def mark_notification_failed(notification_id: int, error_message: str) -> bool:
+def mark_notification_failed(notification_id: int, error_message: str, retry_at_iso: Optional[str] = None) -> bool:
     conn = get_db_connection()
     try:
         cur = conn.cursor()
+        new_status = "retry_scheduled" if retry_at_iso else "failed"
         cur.execute("""
             UPDATE reminder_notifications
-            SET delivery_status = 'failed', error_message = ?
+            SET delivery_status = ?, error_message = ?, next_retry_at = ?,
+                attempt_count = COALESCE(attempt_count, 0) + 1, claimed_by = NULL
             WHERE id = ?
-        """, (error_message, notification_id))
+        """, (new_status, error_message, retry_at_iso, notification_id))
         conn.commit()
         return True
     finally:
@@ -1119,6 +1986,434 @@ def get_user_notifications(user_id: int, limit: int = 30) -> List[Dict[str, Any]
             ORDER BY n.created_at DESC LIMIT ?
         """, (user_id, limit))
         return [dict(r) for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def claim_due_reminder_notifications(
+    worker_id: str,
+    now_utc_iso: Optional[str] = None,
+    limit: int = 25,
+) -> List[Dict[str, Any]]:
+    """
+    Atomically claims currently due reminder events using BEGIN IMMEDIATE so multiple
+    background workers cannot process the same reminder simultaneously.
+    """
+    import datetime as _dt
+    cutoff = now_utc_iso or _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    conn = get_db_connection()
+    try:
+        conn.isolation_level = None
+        cur = conn.cursor()
+        cur.execute("BEGIN IMMEDIATE")
+        cur.execute("""
+            SELECT n.id
+            FROM reminder_notifications n
+            JOIN scheduled_doses d ON n.scheduled_dose_id = d.id
+            WHERE (
+                (n.delivery_status IN ('pending', 'snoozed') AND n.scheduled_for <= ?)
+                OR (n.delivery_status = 'retry_scheduled' AND COALESCE(n.next_retry_at, n.scheduled_for) <= ?)
+            )
+              AND d.status IN ('scheduled', 'snoozed')
+            ORDER BY n.scheduled_for ASC
+            LIMIT ?
+        """, (cutoff, cutoff, int(limit)))
+        ids = [r["id"] for r in cur.fetchall()]
+        if not ids:
+            cur.execute("COMMIT")
+            return []
+
+        placeholders = ",".join(["?"] * len(ids))
+        cur.execute(
+            f"""
+            UPDATE reminder_notifications
+            SET delivery_status = 'processing', claimed_by = ?, claimed_at = CURRENT_TIMESTAMP
+            WHERE id IN ({placeholders}) AND delivery_status IN ('pending', 'snoozed', 'retry_scheduled')
+            """,
+            (worker_id, *ids),
+        )
+        cur.execute(
+            f"""
+            SELECT n.*, d.medicine_name, d.dose_amount, d.scheduled_time, d.scheduled_date,
+                   d.instructions, d.meal_relation, d.status AS dose_status,
+                   u.email AS user_email, u.full_name AS user_name, COALESCE(u.email_verified, 0) AS email_verified
+            FROM reminder_notifications n
+            JOIN scheduled_doses d ON n.scheduled_dose_id = d.id
+            JOIN users u ON n.user_id = u.user_id
+            WHERE n.id IN ({placeholders}) AND n.claimed_by = ? AND n.delivery_status = 'processing'
+            ORDER BY n.scheduled_for ASC
+            """,
+            (*ids, worker_id),
+        )
+        claimed = [dict(r) for r in cur.fetchall()]
+        cur.execute("COMMIT")
+        return claimed
+    except Exception as e:
+        logger.error(f"Error claiming due reminders: {e}")
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        return []
+    finally:
+        conn.close()
+
+
+def create_in_app_notification(
+    user_id: int,
+    patient_id: Optional[int],
+    category: str,
+    event_type: str,
+    title: str,
+    message: str,
+    priority: str = "standard",
+    action_page: Optional[str] = None,
+    action_label: Optional[str] = None,
+    related_medication_id: Optional[int] = None,
+    related_schedule_id: Optional[int] = None,
+    related_dose_id: Optional[int] = None,
+    dedupe_key: Optional[str] = None,
+) -> int:
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        if dedupe_key:
+            cur.execute(
+                """
+                INSERT OR IGNORE INTO notifications (
+                    user_id, patient_id, category, event_type, title, message, priority,
+                    action_page, action_label, related_medication_id, related_schedule_id,
+                    related_dose_id, dedupe_key
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    user_id, patient_id, category, event_type, title, message, priority,
+                    action_page, action_label, related_medication_id, related_schedule_id,
+                    related_dose_id, dedupe_key,
+                ),
+            )
+            conn.commit()
+            if cur.lastrowid:
+                return cur.lastrowid
+            cur.execute("SELECT id FROM notifications WHERE user_id = ? AND dedupe_key = ?", (user_id, dedupe_key))
+            row = cur.fetchone()
+            return int(row["id"]) if row else 0
+
+        cur.execute(
+            """
+            INSERT INTO notifications (
+                user_id, patient_id, category, event_type, title, message, priority,
+                action_page, action_label, related_medication_id, related_schedule_id, related_dose_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                user_id, patient_id, category, event_type, title, message, priority,
+                action_page, action_label, related_medication_id, related_schedule_id, related_dose_id,
+            ),
+        )
+        conn.commit()
+        return cur.lastrowid
+    finally:
+        conn.close()
+
+
+def get_unread_notification_count(user_id: int) -> int:
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT COUNT(*) FROM notifications WHERE user_id = ? AND is_read = 0 AND is_archived = 0",
+            (user_id,),
+        )
+        return int(cur.fetchone()[0])
+    finally:
+        conn.close()
+
+
+def get_user_in_app_notifications(
+    user_id: int,
+    filter_mode: str = "all",
+    category: Optional[str] = None,
+    search_query: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    limit: int = 30,
+    offset: int = 0,
+) -> List[Dict[str, Any]]:
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        clauses = ["n.user_id = ?"]
+        params: List[Any] = [user_id]
+        if filter_mode == "archived":
+            clauses.append("n.is_archived = 1")
+        else:
+            clauses.append("n.is_archived = 0")
+            if filter_mode == "unread":
+                clauses.append("n.is_read = 0")
+        if category and category != "all":
+            clauses.append("n.category = ?")
+            params.append(category)
+        if search_query and search_query.strip():
+            q = f"%{search_query.strip()}%"
+            clauses.append("(n.title LIKE ? OR n.message LIKE ? OR COALESCE(d.medicine_name, '') LIKE ?)")
+            params.extend([q, q, q])
+        if date_from:
+            clauses.append("date(n.created_at) >= date(?)")
+            params.append(date_from)
+        if date_to:
+            clauses.append("date(n.created_at) <= date(?)")
+            params.append(date_to)
+
+        where_sql = " AND ".join(clauses)
+        cur.execute(
+            f"""
+            SELECT n.*, d.medicine_name, d.dose_amount, d.scheduled_time, d.scheduled_date, d.status AS dose_status
+            FROM notifications n
+            LEFT JOIN scheduled_doses d ON n.related_dose_id = d.id
+            WHERE {where_sql}
+            ORDER BY n.created_at DESC, n.id DESC
+            LIMIT ? OFFSET ?
+            """,
+            (*params, int(limit), int(offset)),
+        )
+        return [dict(r) for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def mark_in_app_notification_read(notification_id: int, user_id: int, is_read: bool = True) -> bool:
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        if is_read:
+            cur.execute(
+                "UPDATE notifications SET is_read = 1, read_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?",
+                (notification_id, user_id),
+            )
+        else:
+            cur.execute(
+                "UPDATE notifications SET is_read = 0, read_at = NULL WHERE id = ? AND user_id = ?",
+                (notification_id, user_id),
+            )
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def mark_all_in_app_notifications_read(user_id: int) -> int:
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE notifications SET is_read = 1, read_at = CURRENT_TIMESTAMP WHERE user_id = ? AND is_read = 0 AND is_archived = 0",
+            (user_id,),
+        )
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
+def archive_in_app_notification(notification_id: int, user_id: int) -> bool:
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE notifications SET is_archived = 1, archived_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?",
+            (notification_id, user_id),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def record_delivery_attempt(
+    reminder_notification_id: Optional[int],
+    user_id: int,
+    channel: str,
+    provider: str,
+    attempt_number: int,
+    status: str,
+    error_message: str = "",
+) -> int:
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            INSERT INTO delivery_attempts (reminder_notification_id, user_id, channel, provider, attempt_number, status, error_message)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (reminder_notification_id, user_id, channel, provider, attempt_number, status, error_message),
+        )
+        conn.commit()
+        return cur.lastrowid
+    finally:
+        conn.close()
+
+
+def upsert_worker_heartbeat(
+    worker_id: str,
+    status: str = "running",
+    processed_delta: int = 0,
+    error_delta: int = 0,
+    last_error: Optional[str] = None,
+) -> None:
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            INSERT INTO worker_heartbeats (worker_id, status, last_heartbeat, processed_count, error_count, last_error, started_at)
+            VALUES (?, ?, CURRENT_TIMESTAMP, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(worker_id) DO UPDATE SET
+                status = excluded.status,
+                last_heartbeat = CURRENT_TIMESTAMP,
+                processed_count = worker_heartbeats.processed_count + ?,
+                error_count = worker_heartbeats.error_count + ?,
+                last_error = COALESCE(excluded.last_error, worker_heartbeats.last_error)
+            """,
+            (worker_id, status, processed_delta, error_delta, last_error, processed_delta, error_delta),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_worker_heartbeats() -> List[Dict[str, Any]]:
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM worker_heartbeats ORDER BY last_heartbeat DESC")
+        return [dict(r) for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def get_admin_notification_metrics() -> Dict[str, Any]:
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT COUNT(*) FROM notifications")
+        total_in_app = int(cur.fetchone()[0])
+        cur.execute("SELECT COUNT(*) FROM reminder_notifications")
+        total_events = int(cur.fetchone()[0])
+        cur.execute("SELECT COUNT(*) FROM reminder_notifications WHERE delivery_status IN ('pending', 'due', 'snoozed')")
+        pending_reminders = int(cur.fetchone()[0])
+        cur.execute("SELECT COUNT(*) FROM reminder_notifications WHERE delivery_status = 'retry_scheduled'")
+        retry_queue = int(cur.fetchone()[0])
+        cur.execute("SELECT COUNT(*) FROM reminder_notifications WHERE delivery_status = 'failed'")
+        failed_events = int(cur.fetchone()[0])
+        cur.execute("SELECT COUNT(*) FROM delivery_attempts WHERE status = 'failed'")
+        failed_attempts = int(cur.fetchone()[0])
+        cur.execute("SELECT COUNT(*) FROM delivery_attempts WHERE status IN ('email_accepted', 'sent')")
+        accepted_submissions = int(cur.fetchone()[0])
+        cur.execute("SELECT COUNT(*) FROM medication_schedules WHERE status IN ('active', 'confirmed')")
+        active_schedules = int(cur.fetchone()[0])
+        cur.execute("SELECT COUNT(*) FROM reminder_preferences WHERE email_enabled = 1")
+        email_opt_ins = int(cur.fetchone()[0])
+        cur.execute("SELECT COUNT(*) FROM users WHERE COALESCE(email_verified, 0) = 1")
+        verified_emails = int(cur.fetchone()[0])
+        heartbeats = get_worker_heartbeats()
+        return {
+            "total_in_app_notifications": total_in_app,
+            "total_reminder_events": total_events,
+            "pending_reminders": pending_reminders,
+            "retry_queue": retry_queue,
+            "failed_events": failed_events,
+            "failed_attempts": failed_attempts,
+            "accepted_submissions": accepted_submissions,
+            "active_reminder_schedules": active_schedules,
+            "email_opt_ins": email_opt_ins,
+            "verified_emails": verified_emails,
+            "worker_heartbeats": heartbeats,
+        }
+    finally:
+        conn.close()
+
+
+def set_email_verification_token(user_id: int, token_hash: str, expires_at_iso: str) -> bool:
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            UPDATE users
+            SET email_verification_token_hash = ?, email_verification_expires_at = ?
+            WHERE user_id = ?
+            """,
+            (token_hash, expires_at_iso, user_id),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def verify_email_token(user_id: int, token_hash: str) -> Tuple[bool, str]:
+    import datetime as _dt
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT email_verification_token_hash, email_verification_expires_at FROM users WHERE user_id = ?",
+            (user_id,),
+        )
+        row = cur.fetchone()
+        if not row or not row["email_verification_token_hash"]:
+            return False, "No verification request found."
+        exp = row["email_verification_expires_at"]
+        if exp:
+            try:
+                exp_dt = _dt.datetime.fromisoformat(str(exp).replace("Z", "+00:00"))
+                if _dt.datetime.now(_dt.timezone.utc) > exp_dt:
+                    return False, "Verification code expired. Please request a new code."
+            except Exception:
+                pass
+        if not hmac.compare_digest(str(row["email_verification_token_hash"]), str(token_hash)):
+            return False, "Invalid verification code."
+        cur.execute(
+            """
+            UPDATE users
+            SET email_verified = 1, email_verified_at = CURRENT_TIMESTAMP,
+                email_verification_token_hash = NULL, email_verification_expires_at = NULL
+            WHERE user_id = ?
+            """,
+            (user_id,),
+        )
+        conn.commit()
+        return True, "Email verified successfully."
+    finally:
+        conn.close()
+
+
+def flag_schedule_for_reassessment(patient_id: int, reason: str = "Patient medication or clinical profile changed.") -> bool:
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            UPDATE medication_schedules
+            SET needs_reassessment = 1, status = 'reassessment_required', updated_at = CURRENT_TIMESTAMP
+            WHERE patient_id = ? AND status IN ('active', 'confirmed')
+            """,
+            (patient_id,),
+        )
+        changed = cur.rowcount > 0
+        if changed:
+            cur.execute(
+                """
+                UPDATE reminder_notifications
+                SET delivery_status = 'cancelled', error_message = ?
+                WHERE patient_id = ? AND delivery_status IN ('pending', 'due', 'snoozed', 'retry_scheduled')
+                """,
+                (reason, patient_id),
+            )
+        conn.commit()
+        return changed
     finally:
         conn.close()
 
@@ -1258,28 +2553,54 @@ def log_audit_event(
     entity_type: Optional[str] = None,
     entity_id: Optional[int] = None,
     details: Optional[str] = None,
-    ip_address: Optional[str] = None
+    ip_address: Optional[str] = None,
+    severity: str = "INFO"
 ) -> int:
     conn = get_db_connection()
     try:
         cur = conn.cursor()
         cur.execute("""
-            INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details, ip_address)
-            VALUES (?, ?, ?, ?, ?, ?)
-        """, (user_id, action, entity_type, entity_id, details, ip_address))
+            INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details, ip_address, severity)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (user_id, action, entity_type, entity_id, details, ip_address, severity))
         conn.commit()
         return cur.lastrowid
+    except Exception as e:
+        logger.error(f"Failed to log audit event: {e}")
+        return -1
     finally:
         conn.close()
 
-def get_audit_logs(limit: int = 100, user_id: Optional[int] = None) -> List[Dict[str, Any]]:
+def get_audit_logs(
+    limit: int = 100,
+    user_id: Optional[int] = None,
+    action: Optional[str] = None,
+    severity: Optional[str] = None,
+    search_query: Optional[str] = None
+) -> List[Dict[str, Any]]:
     conn = get_db_connection()
     try:
         cur = conn.cursor()
+        query = "SELECT * FROM audit_logs WHERE 1=1"
+        params: List[Any] = []
         if user_id:
-            cur.execute("SELECT * FROM audit_logs WHERE user_id = ? ORDER BY created_at DESC LIMIT ?", (user_id, limit))
-        else:
-            cur.execute("SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT ?", (limit,))
+            query += " AND user_id = ?"
+            params.append(user_id)
+        if action:
+            query += " AND action = ?"
+            params.append(action)
+        if severity:
+            query += " AND severity = ?"
+            params.append(severity)
+        if search_query:
+            query += " AND (details LIKE ? OR action LIKE ? OR ip_address LIKE ?)"
+            term = f"%{search_query.strip()}%"
+            params.extend([term, term, term])
+
+        query += " ORDER BY created_at DESC LIMIT ?"
+        params.append(limit)
+
+        cur.execute(query, tuple(params))
         return [dict(r) for r in cur.fetchall()]
     finally:
         conn.close()
@@ -1354,7 +2675,13 @@ def get_table_data_paginated(
         cur.execute(f"SELECT COUNT(*) FROM {table_name}")
         total = cur.fetchone()[0]
 
-        cur.execute(f"SELECT * FROM {table_name} ORDER BY 1 DESC LIMIT ? OFFSET ?", (limit, offset))
+        if table_name == "users":
+            cur.execute(
+                "SELECT user_id, full_name, email, role, status, is_verified, last_login, failed_login_attempts, timezone, created_at FROM users ORDER BY user_id DESC LIMIT ? OFFSET ?",
+                (limit, offset),
+            )
+        else:
+            cur.execute(f"SELECT * FROM {table_name} ORDER BY 1 DESC LIMIT ? OFFSET ?", (limit, offset))
         rows = [dict(r) for r in cur.fetchall()]
         return rows, total
     finally:
