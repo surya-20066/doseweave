@@ -16,6 +16,7 @@ ClinicalKnowledgeService and curated pharmacology rules to perform:
 """
 
 import re
+import math
 import datetime
 from typing import Dict, Any, List, Optional, Tuple
 from services.clinical_knowledge_service import clinical_knowledge_service
@@ -673,6 +674,23 @@ class ClinicalVerificationService:
             if not contributing_factors:
                 contributing_factors.append("No major/moderate interactions, allergies, or severe symptoms identified in checked datasets.")
 
+        risk_scoring = self._compute_dynamic_risk_score(
+            patient=patient,
+            verified_meds=verified_meds,
+            documented_dd=documented_dd,
+            disease_findings=disease_findings,
+            allergy_findings=allergy_findings,
+            food_findings=food_findings,
+            dosage_findings=dosage_findings,
+            duplications=duplications,
+            side_effect_comps=side_effect_comps,
+            symptom_assessment=symptom_assessment,
+            symptoms=symptoms,
+            completeness_pct=completeness_pct,
+            unresolved_all=unresolved_all,
+            ml_result=ml_result,
+        )
+
         # 9. Personalized, evidence-grounded recommendations (no repetitive generic filler)
         recommendations = self._build_personalized_recommendations(
             overall_concern=overall_concern,
@@ -732,6 +750,7 @@ class ClinicalVerificationService:
             "verified_medications": verified_meds,
             "interaction_summary": interaction_summary,
             "ml_prediction": ml_result,
+            "risk_scoring": risk_scoring,
             "emergency_assessment": {
                 "is_emergency": symptom_assessment["emergency_detected"],
                 "emergency_symptoms": symptom_assessment["emergency_symptoms"],
@@ -762,6 +781,7 @@ class ClinicalVerificationService:
                     "contributing_factors": contributing_factors,
                     "completeness_pct": completeness_pct,
                     "ml_prediction": ml_result,
+                    "risk_scoring": risk_scoring,
                 },
                 "C_individual_medicine_analysis": verified_meds,
                 "D_drug_drug_interactions": dd_pairs,
@@ -877,6 +897,186 @@ class ClinicalVerificationService:
             })
 
         return recs
+
+    def _compute_dynamic_risk_score(
+        self,
+        patient: Dict[str, Any],
+        verified_meds: List[Dict[str, Any]],
+        documented_dd: List[Dict[str, Any]],
+        disease_findings: List[Dict[str, Any]],
+        allergy_findings: List[Dict[str, Any]],
+        food_findings: List[Dict[str, Any]],
+        dosage_findings: List[Dict[str, Any]],
+        duplications: List[Dict[str, Any]],
+        side_effect_comps: List[Dict[str, Any]],
+        symptom_assessment: Dict[str, Any],
+        symptoms: List[Dict[str, Any]],
+        completeness_pct: float,
+        unresolved_all: List[str],
+        ml_result: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """
+        Computes a dynamic, transparent composite risk score (0-100) and risk level
+        from live clinical database findings, patient inputs, uncertainty/completeness,
+        and the experimental ML model output. Never uses hardcoded dummy scores.
+        """
+        domains: List[Tuple[str, str, float, str]] = []
+
+        # 1. Drug-drug interactions (DDInter 2.0 / clinical_knowledge.db)
+        major_dd = [p for p in documented_dd if p.get("severity") == "Major"]
+        mod_dd = [p for p in documented_dd if p.get("severity") == "Moderate"]
+        minor_dd = [p for p in documented_dd if p.get("severity") == "Minor"]
+        dd_burden = (len(major_dd) * 0.55) + (len(mod_dd) * 0.22) + (len(minor_dd) * 0.07)
+        if dd_burden > 0:
+            pairs_txt = ", ".join(f"{p['medicine_1']} + {p['medicine_2']} ({p['severity']})" for p in documented_dd[:3])
+            domains.append(("Drug-Drug Interactions", "DDInter 2.0 / Clinical DB", dd_burden, pairs_txt))
+
+        # 2. Drug-disease & organ/age contraindications (DailyMed Warnings)
+        maj_dis = [d for d in disease_findings if d.get("severity") == "Major"]
+        mod_dis = [d for d in disease_findings if d.get("severity") == "Moderate"]
+        dis_burden = (len(maj_dis) * 0.50) + (len(mod_dis) * 0.20)
+        if dis_burden > 0:
+            dis_txt = ", ".join(f"{d['medicine']} vs {d['condition']} ({d['severity']})" for d in (maj_dis + mod_dis)[:3])
+            domains.append(("Drug-Disease & Organ Contraindications", "DailyMed / Clinical Rules", dis_burden, dis_txt))
+
+        # 3. Drug-allergy & cross-reactivity alerts
+        alg_burden = len(allergy_findings) * 0.85
+        if alg_burden > 0:
+            alg_txt = ", ".join(f"{a['medicine']} -> {a['allergen']}" for a in allergy_findings[:3])
+            domains.append(("Drug-Allergy Alerts", "Patient Allergies", alg_burden, alg_txt))
+
+        # 4. Drug-food & lifestyle interactions
+        maj_food = [f for f in food_findings if f.get("severity") == "Major"]
+        mod_food = [f for f in food_findings if f.get("severity") == "Moderate"]
+        min_food = [f for f in food_findings if f.get("severity") == "Minor"]
+        food_burden = (len(maj_food) * 0.25) + (len(mod_food) * 0.12) + (len(min_food) * 0.04)
+        if food_burden > 0:
+            f_txt = ", ".join(f"{f['medicine']} + {f['substance']} ({f['severity']})" for f in (maj_food + mod_food + min_food)[:3])
+            domains.append(("Drug-Food & Lifestyle", "Dietary / Lifestyle", food_burden, f_txt))
+
+        # 5. Therapeutic duplication & dosage/frequency discrepancies
+        dose_issues = [d for d in dosage_findings if d.get("concerns")]
+        dup_dose_burden = (len(duplications) * 0.22) + (len(dose_issues) * 0.16)
+        if dup_dose_burden > 0:
+            dd_parts = []
+            if duplications:
+                dd_parts.append(f"{len(duplications)} duplicate ingredient(s)")
+            if dose_issues:
+                dd_parts.append(f"{len(dose_issues)} dosage/frequency concern(s)")
+            domains.append(("Dosage & Therapeutic Duplication", "Regimen Review", dup_dose_burden, "; ".join(dd_parts)))
+
+        # 6. Symptoms & documented side-effect matches (SIDER / FAERS)
+        sym_burden = 0.0
+        if symptom_assessment.get("emergency_detected"):
+            sym_burden += 1.20
+        for s in symptoms:
+            sev = (s.get("severity") or "").lower()
+            if "severe" in sev or "critical" in sev:
+                sym_burden += 0.30
+            elif "moderate" in sev:
+                sym_burden += 0.14
+            else:
+                sym_burden += 0.05
+        se_matches = sum(1 for sc in side_effect_comps if sc.get("matched_patient_symptoms"))
+        sym_burden += se_matches * 0.06
+        if sym_burden > 0:
+            s_txt = f"{len(symptoms)} reported symptom(s), {se_matches} SIDER/FAERS side-effect match(es)"
+            if symptom_assessment.get("emergency_detected"):
+                s_txt = f"Emergency warning signs: {', '.join(symptom_assessment.get('emergency_symptoms', []))} | " + s_txt
+            domains.append(("Symptoms & Documented Side Effects", "SIDER / FAERS / Triage", sym_burden, s_txt))
+
+        # 7. Patient baseline complexity (age, organ status, polypharmacy)
+        base_burden = 0.0
+        base_notes = []
+        age_val = float(patient.get("age") or 0)
+        if age_val >= 75:
+            base_burden += 0.18
+            base_notes.append(f"Age {int(age_val)}y (>=75)")
+        elif age_val >= 65:
+            base_burden += 0.10
+            base_notes.append(f"Age {int(age_val)}y (>=65)")
+        if len(verified_meds) >= 5:
+            base_burden += 0.12
+            base_notes.append(f"Polypharmacy ({len(verified_meds)} medicines)")
+        elif len(verified_meds) >= 3:
+            base_burden += 0.06
+            base_notes.append(f"{len(verified_meds)} concurrent medicines")
+        k_stat = (patient.get("kidney_condition") or "").lower()
+        l_stat = (patient.get("liver_condition") or "").lower()
+        if any(w in k_stat for w in ("impair", "ckd", "disease", "failure")):
+            base_burden += 0.15
+            base_notes.append(f"Kidney: {patient.get('kidney_condition')}")
+        if any(w in l_stat for w in ("impair", "disease", "cirrhosis", "failure")):
+            base_burden += 0.15
+            base_notes.append(f"Liver: {patient.get('liver_condition')}")
+        if base_burden > 0:
+            domains.append(("Patient Baseline & Polypharmacy", "Patient Profile", base_burden, ", ".join(base_notes)))
+
+        # 8. Missing / unverified data uncertainty (never assume missing data is safe)
+        unmapped_cnt = sum(1 for vm in verified_meds if not vm.get("rxcui"))
+        unc_burden = ((100.0 - float(completeness_pct or 0.0)) / 100.0) * 0.25 + (unmapped_cnt * 0.10)
+        if unc_burden > 0.01:
+            domains.append((
+                "Data Completeness & Unverified Items",
+                "Uncertainty Guard",
+                unc_burden,
+                f"Completeness {float(completeness_pct or 0):.0f}%, {unmapped_cnt} unmapped medicine(s), {len(unresolved_all)} unresolved item(s)",
+            ))
+
+        total_burden = sum(b for _, _, b, _ in domains)
+        clinical_evidence_score = round(100.0 * (1.0 - math.exp(-total_burden)), 1) if total_burden > 0 else 0.0
+
+        ml_available = bool(ml_result.get("ml_available")) and ml_result.get("risk_score") is not None
+        ml_score = round(float(ml_result["risk_score"]), 1) if ml_available else None
+
+        if ml_score is not None:
+            blended_score = round((0.70 * clinical_evidence_score) + (0.30 * ml_score), 1)
+        else:
+            blended_score = clinical_evidence_score
+
+        # Prioritize critical interactions & emergency symptoms regardless of numerical score
+        if symptom_assessment.get("emergency_detected") or allergy_findings:
+            overall_risk_score = round(max(blended_score, 85.0), 1)
+            risk_level = "Critical"
+        elif major_dd or maj_dis or symptom_assessment.get("category") == "Urgent medical attention":
+            overall_risk_score = round(max(blended_score, 65.0), 1)
+            risk_level = "Critical" if overall_risk_score >= 80.0 else "High"
+        else:
+            overall_risk_score = blended_score
+            if overall_risk_score >= 75.0:
+                risk_level = "Critical"
+            elif overall_risk_score >= 55.0:
+                risk_level = "High"
+            elif overall_risk_score >= 25.0:
+                risk_level = "Moderate"
+            else:
+                risk_level = "Low"
+
+        score_breakdown = []
+        if total_burden > 0:
+            for name, cat, b, detail in sorted(domains, key=lambda x: x[2], reverse=True):
+                share_pts = round((b / total_burden) * clinical_evidence_score, 1)
+                score_breakdown.append({
+                    "factor": name,
+                    "category": cat,
+                    "impact_points": share_pts,
+                    "evidence_detail": detail,
+                })
+
+        return {
+            "overall_risk_score": overall_risk_score,
+            "estimated_risk_percentage": overall_risk_score,
+            "risk_level": risk_level,
+            "clinical_evidence_score": clinical_evidence_score,
+            "ml_risk_score": ml_score,
+            "ml_risk_level": ml_result.get("risk_level", "UNAVAILABLE"),
+            "ml_confidence": ml_result.get("model_confidence"),
+            "score_breakdown": score_breakdown,
+            "disclaimer": (
+                "Composite decision-support index combining verified clinical findings and experimental ML output; "
+                "not a clinically validated probability of harm."
+            ),
+        }
 
 
 clinical_verification_service = ClinicalVerificationService()

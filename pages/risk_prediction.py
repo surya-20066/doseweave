@@ -9,6 +9,8 @@ Integrates:
 """
 
 import html as html_lib
+import hashlib
+import json
 import streamlit as st
 from database.database import (
     save_risk_assessment,
@@ -63,10 +65,11 @@ def _execute_and_save_assessment(patient_id: int, patient: dict, medications: li
         + inter_summary.get("allergies", [])
     )
 
+    rs = assessment.get("risk_scoring") or {}
     save_risk_assessment(
         patient_id=patient_id,
         risk_level=compat_level,
-        risk_score=ml.get("risk_score"),
+        risk_score=rs.get("overall_risk_score") if rs.get("overall_risk_score") is not None else ml.get("risk_score"),
         model_confidence=ml.get("model_confidence"),
         top_factors=ml.get("top_contributing_factors", []),
         raw_features=ml.get("raw_features", {}),
@@ -171,9 +174,19 @@ def render_risk_prediction():
 
     latest_db = history[0] if history else None
     db_is_outdated = bool(latest_db and latest_db.get("status") == "outdated")
+    input_sig = hashlib.sha256(
+        json.dumps(
+            {"patient": patient, "medications": medications, "foods": foods, "symptoms": symptoms},
+            sort_keys=True,
+            default=str,
+        ).encode("utf-8")
+    ).hexdigest()
+    inputs_changed = st.session_state.get("last_assessment_input_sig") != input_sig
     needs_auto_run = (
-        st.session_state.get("last_clinical_assessment") is None
-        and (latest_db is None or db_is_outdated or not latest_db.get("clinical_analysis"))
+        inputs_changed
+        or st.session_state.get("last_clinical_assessment") is None
+        or db_is_outdated
+        or not (latest_db and latest_db.get("clinical_analysis"))
     )
 
     bc1, bc2, bc3 = st.columns([1.2, 1.2, 1])
@@ -197,6 +210,7 @@ def render_risk_prediction():
         with st.spinner("Verifying medicines and clinical interactions against RxNorm, DDInter 2.0, DailyMed, SIDER & FAERS..."):
             assessment = _execute_and_save_assessment(patient_id, patient, medications, foods, symptoms)
             st.session_state.last_clinical_assessment = assessment
+            st.session_state.last_assessment_input_sig = input_sig
             st.session_state.last_interaction_data = assessment["interaction_summary"]
             st.session_state.risk_analyzed = True
             st.session_state.gemini_clinical_explanation = None
@@ -217,6 +231,7 @@ def render_risk_prediction():
                 "Absence of an interaction record does not guarantee safety.",
             ],
             "ml_prediction": dca_saved.get("B_overall_clinical_assessment", {}).get("ml_prediction", {"ml_available": False}),
+            "risk_score": latest_db.get("risk_score"),
             "emergency_assessment": {"is_emergency": bool(latest_db.get("emergency_flag")), "emergency_symptoms": []},
             "recommendations": dca_saved.get("M_personalized_recommendations", []),
             "detailed_clinical_analysis": dca_saved,
@@ -267,45 +282,96 @@ def render_risk_prediction():
     # 1. OVERALL HEALTH ASSESSMENT
     # =========================================================================
     with st.expander("🩺 1. Overall Health Assessment", expanded=True):
-        oc1, oc2, oc3 = st.columns(3)
-        with oc1:
-            badge_css = _concern_badge_style(concern)
-            st.markdown(f"""
-                <div class="clean-card" style="text-align:center; padding:1.1rem !important; min-height:138px;">
-                    <div style="font-size:0.72rem;font-weight:800;color:#64748B;text-transform:uppercase;">OVERALL CLINICAL CONCERN</div>
-                    <div style="margin:0.75rem 0;">
-                        <span style="{badge_css} font-size:0.98rem; font-weight:800; padding:0.38rem 0.95rem; border-radius:9999px;">{html_lib.escape(concern)}</span>
-                    </div>
-                    <div style="font-size:0.76rem;color:#64748B;">Verified clinical evidence & triage</div>
-                </div>
-            """, unsafe_allow_html=True)
-        with oc2:
-            if ml.get("ml_available"):
+        rs = assessment.get("risk_scoring") or dca.get("B_overall_clinical_assessment", {}).get("risk_scoring") or {}
+        overall_score = rs.get("overall_risk_score") if rs.get("overall_risk_score") is not None else (
+            ml.get("risk_score") if ml.get("risk_score") is not None else assessment.get("risk_score")
+        )
+        risk_pct = rs.get("estimated_risk_percentage") if rs.get("estimated_risk_percentage") is not None else overall_score
+        risk_lvl = rs.get("risk_level") or concern
+        score_val = float(overall_score) if overall_score is not None else 0.0
+        gauge_color = "#DC2626" if risk_lvl == "Critical" else ("#EA580C" if risk_lvl == "High" else ("#F59E0B" if risk_lvl == "Moderate" else "#10B981"))
+
+        g_col, cards_col = st.columns([1.05, 2.2])
+        with g_col:
+            import plotly.graph_objects as go
+            fig = go.Figure(go.Indicator(
+                mode="gauge+number",
+                value=score_val,
+                number={"suffix": " / 100", "font": {"size": 24, "color": "#0F172A"}},
+                title={"text": f"<b>{html_lib.escape(risk_lvl)} Risk</b><br><span style='font-size:12px;color:#64748B;'>Est. Risk Index: {score_val:.1f}%</span>", "font": {"size": 14}},
+                gauge={
+                    "axis": {"range": [0, 100], "tickwidth": 1, "tickcolor": "#CBD5E1"},
+                    "bar": {"color": gauge_color},
+                    "bgcolor": "#F8FAFC",
+                    "borderwidth": 1,
+                    "bordercolor": "#E2E8F0",
+                    "steps": [
+                        {"range": [0, 25], "color": "#DCFCE7"},
+                        {"range": [25, 55], "color": "#FEF3C7"},
+                        {"range": [55, 75], "color": "#FFEDD5"},
+                        {"range": [75, 100], "color": "#FEE2E2"},
+                    ],
+                },
+            ))
+            fig.update_layout(height=210, margin=dict(l=18, r=18, t=42, b=10), paper_bgcolor="rgba(0,0,0,0)")
+            st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
+
+        with cards_col:
+            score_line_html = (
+                f"<div style='font-size:0.86rem;font-weight:700;color:#0F172A;margin-top:0.35rem;'>"
+                f"Score: {float(overall_score):.1f}/100 &nbsp;|&nbsp; Est. {float(risk_pct):.1f}%"
+                f"</div>"
+                if overall_score is not None
+                else ""
+            )
+            oc1, oc2, oc3 = st.columns(3)
+            with oc1:
+                badge_css = _concern_badge_style(concern)
                 st.markdown(f"""
-                    <div class="clean-card" style="text-align:center; padding:1.1rem !important; min-height:138px;">
-                        <div style="font-size:0.72rem;font-weight:800;color:#64748B;text-transform:uppercase;">EXPERIMENTAL ML MODEL</div>
-                        <div style="font-size:1.22rem;font-weight:800;color:#1E40AF;margin:0.45rem 0;">{html_lib.escape(str(ml.get('risk_level')))}</div>
-                        <div style="font-size:0.76rem;color:#64748B;">Confidence: {ml.get('model_confidence')}% ({html_lib.escape(str(ml.get('model_name')))})</div>
-                        <div style="font-size:0.68rem;color:#94A3B8;margin-top:0.15rem;">Synthetic benchmark only</div>
+                    <div class="clean-card" style="text-align:center; padding:1.1rem !important; min-height:148px;">
+                        <div style="font-size:0.72rem;font-weight:800;color:#64748B;text-transform:uppercase;">VERIFIED CLINICAL CONCERN</div>
+                        <div style="margin:0.65rem 0 0.35rem 0;">
+                            <span style="{badge_css} font-size:0.95rem; font-weight:800; padding:0.35rem 0.9rem; border-radius:9999px;">{html_lib.escape(concern)}</span>
+                        </div>
+                        {score_line_html}
+                        <div style="font-size:0.74rem;color:#64748B;margin-top:0.2rem;">Evidence score: {rs.get('clinical_evidence_score', 'N/A')}/100</div>
                     </div>
                 """, unsafe_allow_html=True)
-            else:
+            with oc2:
+                if ml.get("ml_available"):
+                    ml_score_val = ml.get("risk_score")
+                    ml_score_txt = f"ML Score: {float(ml_score_val):.1f}/100 | " if ml_score_val is not None else ""
+                    st.markdown(f"""
+                        <div class="clean-card" style="text-align:center; padding:1.1rem !important; min-height:148px;">
+                            <div style="font-size:0.72rem;font-weight:800;color:#64748B;text-transform:uppercase;">EXPERIMENTAL ML ESTIMATE</div>
+                            <div style="font-size:1.18rem;font-weight:800;color:#1E40AF;margin:0.45rem 0;">{html_lib.escape(str(ml.get('risk_level')))}</div>
+                            <div style="font-size:0.75rem;color:#64748B;">{ml_score_txt}Confidence: {ml.get('model_confidence')}%</div>
+                            <div style="font-size:0.68rem;color:#94A3B8;margin-top:0.15rem;">Trained ML model (synthetic benchmark only)</div>
+                        </div>
+                    """, unsafe_allow_html=True)
+                else:
+                    st.markdown(f"""
+                        <div class="clean-card" style="text-align:center; padding:1.1rem !important; min-height:148px;">
+                            <div style="font-size:0.72rem;font-weight:800;color:#64748B;text-transform:uppercase;">EXPERIMENTAL ML ESTIMATE</div>
+                            <div style="font-size:1.05rem;font-weight:700;color:#64748B;margin:0.6rem 0;">Unavailable</div>
+                            <div style="font-size:0.76rem;color:#94A3B8;">{html_lib.escape(str(ml.get('error', 'Model not loaded')))}</div>
+                        </div>
+                    """, unsafe_allow_html=True)
+            with oc3:
+                sym_cat = dca.get("I_symptom_assessment", {}).get("category", "Lower concern")
                 st.markdown(f"""
-                    <div class="clean-card" style="text-align:center; padding:1.1rem !important; min-height:138px;">
-                        <div style="font-size:0.72rem;font-weight:800;color:#64748B;text-transform:uppercase;">EXPERIMENTAL ML MODEL</div>
-                        <div style="font-size:1.05rem;font-weight:700;color:#64748B;margin:0.6rem 0;">Unavailable</div>
-                        <div style="font-size:0.76rem;color:#94A3B8;">{html_lib.escape(str(ml.get('error', 'Model not loaded')))}</div>
+                    <div class="clean-card" style="text-align:center; padding:1.1rem !important; min-height:148px;">
+                        <div style="font-size:0.72rem;font-weight:800;color:#64748B;text-transform:uppercase;">SYMPTOM TRIAGE & COMPLETENESS</div>
+                        <div style="font-size:1.08rem;font-weight:800;color:#0F172A;margin:0.45rem 0;">{html_lib.escape(sym_cat)}</div>
+                        <div style="font-size:0.76rem;color:#64748B;">Completeness: {assessment.get('completeness_pct', 0):.0f}% | Unresolved: {len(unresolved_list)}</div>
                     </div>
                 """, unsafe_allow_html=True)
-        with oc3:
-            sym_cat = dca.get("I_symptom_assessment", {}).get("category", "Lower concern")
-            st.markdown(f"""
-                <div class="clean-card" style="text-align:center; padding:1.1rem !important; min-height:138px;">
-                    <div style="font-size:0.72rem;font-weight:800;color:#64748B;text-transform:uppercase;">SYMPTOM TRIAGE & COMPLETENESS</div>
-                    <div style="font-size:1.1rem;font-weight:800;color:#0F172A;margin:0.45rem 0;">{html_lib.escape(sym_cat)}</div>
-                    <div style="font-size:0.76rem;color:#64748B;">Completeness: {assessment.get('completeness_pct', 0):.0f}% | Unresolved: {len(unresolved_list)}</div>
-                </div>
-            """, unsafe_allow_html=True)
+
+        if rs.get("score_breakdown"):
+            st.markdown("**Major Risk-Contributing Factors (Dynamic Evidence Breakdown):**")
+            for sb in rs["score_breakdown"]:
+                st.markdown(f"- **{sb['factor']}** (`{sb['category']}` • **+{sb['impact_points']} pts**): {sb['evidence_detail']}")
+        st.caption(rs.get("disclaimer", "Composite decision-support index combining verified clinical findings and experimental ML output; not a clinically validated probability of harm."))
 
         # Patient Health Summary + Key Risk Factors side by side
         s_a = dca.get("A_patient_health_summary", {})
@@ -327,14 +393,6 @@ def render_risk_prediction():
 
         if unresolved_list:
             st.warning("**Important Unresolved Information:** " + " • ".join(unresolved_list[:3]) + (f" (+{len(unresolved_list) - 3} more in relevant sections)" if len(unresolved_list) > 3 else ""))
-
-        if gemini_service.is_available():
-            if st.button("💬 Generate Plain-Language Summary (Gemini)", key="gen_gemini_summary_btn"):
-                with st.spinner("Summarizing verified clinical findings..."):
-                    st.session_state.gemini_clinical_explanation = gemini_service.explain_verified_findings(assessment)
-            g_exp = st.session_state.get("gemini_clinical_explanation")
-            if g_exp and g_exp.get("available"):
-                st.info(g_exp["summary"])
 
         st.caption("Limitations: " + " ".join(assessment.get("limitations", [])))
 
@@ -481,24 +539,3 @@ def render_risk_prediction():
             st.markdown("**Unresolved Items Requiring Verification:**")
             for u_item in unresolved_list:
                 st.markdown(f"- ⚠️ {u_item}")
-
-    # =========================================================================
-    # ASSESSMENT HISTORY (Separate Section at Bottom)
-    # =========================================================================
-    st.markdown("---")
-    st.markdown("### 📜 Assessment History")
-    if history:
-        hist_rows = [
-            {
-                "ID": h["id"],
-                "Timestamp": h["created_at"],
-                "Status": h.get("status", "current"),
-                "Concern": h.get("overall_concern") or h.get("risk_level"),
-                "Completeness %": h.get("completeness_pct"),
-                "Model Version": h.get("model_version") or "legacy",
-            }
-            for h in history
-        ]
-        st.dataframe(pd.DataFrame(hist_rows), use_container_width=True, hide_index=True)
-    else:
-        st.info("No previous assessments recorded.")

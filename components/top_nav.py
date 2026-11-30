@@ -158,6 +158,8 @@ def render_top_nav():
                         st.rerun()
             with b_out:
                 if st.button("LOGOUT", key="topnav_logout_auth", use_container_width=True):
+                    from services.supabase_auth_service import supabase_auth_service
+                    supabase_auth_service.sign_out(st.session_state.get("supabase_access_token", ""))
                     st.session_state.clear()
                     st.session_state.current_page = "home"
                     st.rerun()

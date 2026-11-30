@@ -149,6 +149,21 @@ def _run_migrations(conn):
         cursor.execute("ALTER TABLE users ADD COLUMN email_verification_token_hash TEXT")
     if "email_verification_expires_at" not in u_cols:
         cursor.execute("ALTER TABLE users ADD COLUMN email_verification_expires_at TIMESTAMP")
+    if "supabase_user_id" not in u_cols:
+        cursor.execute("ALTER TABLE users ADD COLUMN supabase_user_id TEXT")
+    if "auth_provider" not in u_cols:
+        cursor.execute("ALTER TABLE users ADD COLUMN auth_provider TEXT DEFAULT 'local'")
+    cursor.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_supabase_uid ON users(supabase_user_id) WHERE supabase_user_id IS NOT NULL"
+    )
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS oauth_pkce_states (
+            state TEXT PRIMARY KEY,
+            code_verifier TEXT NOT NULL,
+            flow TEXT DEFAULT 'oauth',
+            created_at REAL NOT NULL
+        )
+    """)
 
     # 2. Patients table migrations
     cursor.execute("PRAGMA table_info(patients)")
@@ -581,6 +596,226 @@ def change_user_password(user_id: int, current_password: str, new_password: str)
     except Exception as e:
         logger.error(f"Error changing password: {e}")
         return False, f"Failed to change password: {str(e)}"
+    finally:
+        conn.close()
+
+
+def store_pkce_state(state: str, code_verifier: str, flow: str = "oauth") -> None:
+    """Stores a short-lived one-time PKCE code_verifier keyed by state for OAuth/recovery redirects."""
+    import time
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cutoff = time.time() - 900.0
+        cur.execute("DELETE FROM oauth_pkce_states WHERE created_at < ?", (cutoff,))
+        cur.execute(
+            "INSERT OR REPLACE INTO oauth_pkce_states (state, code_verifier, flow, created_at) VALUES (?, ?, ?, ?)",
+            (state, code_verifier, flow, time.time()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def consume_pkce_state(state: str, max_age_seconds: int = 600) -> Optional[Tuple[str, str]]:
+    """Retrieves and deletes a one-time PKCE (code_verifier, flow) pair if unexpired."""
+    import time
+    if not state:
+        return None
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT code_verifier, flow, created_at FROM oauth_pkce_states WHERE state = ?", (state,))
+        row = cur.fetchone()
+        cur.execute("DELETE FROM oauth_pkce_states WHERE state = ?", (state,))
+        conn.commit()
+        if not row:
+            return None
+        if (time.time() - float(row["created_at"])) > max_age_seconds:
+            return None
+        return row["code_verifier"], row["flow"]
+    finally:
+        conn.close()
+
+
+def link_or_create_supabase_user(
+    supabase_user_id: str,
+    email: str,
+    full_name: str = "",
+    email_verified: bool = False,
+    auth_provider: str = "google",
+    client_ip: Optional[str] = None,
+    allow_create: bool = True,
+) -> Dict[str, Any]:
+    """
+    Safely resolves a Supabase-authenticated regular user to a local SQLite user record.
+    - Blocks admin accounts from OAuth/Supabase linking (admins must use Admin Portal).
+    - Prevents duplicate accounts and unsafe linking on unverified emails or conflicting IDs.
+    - Preserves all existing SQLite patient records, medications, schedules, and assessments.
+    """
+    sub = (supabase_user_id or "").strip()
+    norm_email = (email or "").strip().lower()
+    clean_name = (full_name or "").strip() or (norm_email.split("@")[0] if "@" in norm_email else "Patient User")
+    if not sub or not norm_email or "@" not in norm_email:
+        return {"error": "INVALID_IDENTITY", "message": "Invalid Supabase identity payload."}
+
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        # 1. Primary lookup by linked supabase_user_id
+        cur.execute("SELECT * FROM users WHERE supabase_user_id = ?", (sub,))
+        row = cur.fetchone()
+        if row:
+            user = dict(row)
+            if user.get("role") == "admin":
+                log_audit_event(user["user_id"], "AUTH_BLOCKED", "users", user["user_id"], "Blocked Supabase login on admin account", client_ip, severity="CRITICAL")
+                return {"error": "ADMIN_OAUTH_BLOCKED", "message": "Administrator accounts must sign in via the dedicated Admin Portal."}
+            if user.get("status") == "suspended":
+                log_audit_event(user["user_id"], "AUTH_BLOCKED", "users", user["user_id"], "Login blocked: Account is suspended", client_ip, severity="CRITICAL")
+                return {"error": "ACCOUNT_SUSPENDED", "message": "This account is suspended. Contact an administrator."}
+            cur.execute(
+                """
+                UPDATE users
+                SET last_login = CURRENT_TIMESTAMP,
+                    failed_login_attempts = 0,
+                    email_verified = CASE WHEN ? THEN 1 ELSE email_verified END,
+                    auth_provider = COALESCE(NULLIF(auth_provider, ''), ?)
+                WHERE user_id = ?
+                """,
+                (1 if email_verified else 0, auth_provider, user["user_id"]),
+            )
+            conn.commit()
+            user.pop("password_hash", None)
+            log_audit_event(user["user_id"], "AUTH_SUCCESS", "users", user["user_id"], f"Supabase ({auth_provider}) login for {user['email']}", client_ip, severity="INFO")
+            return user
+
+        # 2. Safe email-based linking (only when email is verified and not already bound to another Supabase ID)
+        cur.execute("SELECT * FROM users WHERE LOWER(email) = LOWER(?)", (norm_email,))
+        email_row = cur.fetchone()
+        if email_row:
+            existing = dict(email_row)
+            if existing.get("role") == "admin":
+                log_audit_event(existing["user_id"], "AUTH_BLOCKED", "users", existing["user_id"], "Blocked OAuth linking to admin account", client_ip, severity="CRITICAL")
+                return {"error": "ADMIN_OAUTH_BLOCKED", "message": "Administrator accounts cannot be accessed via Google or Supabase OAuth."}
+            if existing.get("status") == "suspended":
+                return {"error": "ACCOUNT_SUSPENDED", "message": "This account is suspended. Contact an administrator."}
+            if existing.get("supabase_user_id") and existing["supabase_user_id"] != sub:
+                log_audit_event(existing["user_id"], "AUTH_CONFLICT", "users", existing["user_id"], "Conflicting supabase_user_id rejected", client_ip, severity="WARNING")
+                return {"error": "LINK_CONFLICT", "message": "This email is already linked to a different external identity."}
+            if not email_verified:
+                return {"error": "UNVERIFIED_EMAIL_LINK_BLOCKED", "message": "Email must be verified before linking to an existing DoseWeave account."}
+
+            cur.execute(
+                """
+                UPDATE users
+                SET supabase_user_id = ?,
+                    auth_provider = ?,
+                    email_verified = 1,
+                    last_login = CURRENT_TIMESTAMP,
+                    failed_login_attempts = 0
+                WHERE user_id = ?
+                """,
+                (sub, auth_provider, existing["user_id"]),
+            )
+            conn.commit()
+            cur.execute("SELECT * FROM users WHERE user_id = ?", (existing["user_id"],))
+            linked = dict(cur.fetchone())
+            linked.pop("password_hash", None)
+            log_audit_event(linked["user_id"], "AUTH_LINKED", "users", linked["user_id"], f"Linked Supabase ({auth_provider}) ID to existing account {norm_email}", client_ip, severity="INFO")
+            return linked
+
+        # 3. Create new regular patient user (never admin) only when sign-up is permitted
+        if not allow_create:
+            log_audit_event(None, "AUTH_FAILURE", "users", None, f"Google Sign-In rejected for unregistered email: {norm_email}", client_ip, severity="WARNING")
+            return {
+                "error": "ACCOUNT_NOT_FOUND",
+                "message": "No account found. Please sign up with Google before signing in.",
+            }
+
+        placeholder_hash = hash_password(os.urandom(32).hex())
+        cur.execute(
+            """
+            INSERT INTO users (full_name, email, password_hash, role, status, is_verified, password_algo, email_verified, supabase_user_id, auth_provider, last_login)
+            VALUES (?, ?, ?, 'patient', 'active', 1, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            """,
+            (
+                clean_name,
+                norm_email,
+                placeholder_hash,
+                f"supabase_{auth_provider}",
+                1 if email_verified else 0,
+                sub,
+                auth_provider,
+            ),
+        )
+        new_uid = cur.lastrowid
+        conn.commit()
+        cur.execute("SELECT * FROM users WHERE user_id = ?", (new_uid,))
+        created = dict(cur.fetchone())
+        created.pop("password_hash", None)
+        log_audit_event(new_uid, "USER_REGISTERED", "users", new_uid, f"Registered new patient via Supabase ({auth_provider}): {norm_email}", client_ip, severity="INFO")
+        return created
+    except Exception as exc:
+        logger.error(f"SQLite user synchronization failed for {norm_email}: {exc}")
+        return {"error": "DB_SYNC_FAILED", "message": "Unable to synchronize account record. Please try again."}
+    finally:
+        conn.close()
+
+
+def validate_active_user_session(user_id: Optional[int]) -> Optional[Dict[str, Any]]:
+    """Verifies at backend level that a session user exists in SQLite and is active."""
+    if not user_id:
+        return None
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT user_id, full_name, email, role, status, auth_provider, email_verified, timezone, last_login, created_at FROM users WHERE user_id = ?",
+            (user_id,),
+        )
+        row = cur.fetchone()
+        if not row:
+            return None
+        u = dict(row)
+        if u.get("status") != "active":
+            return None
+        return u
+    finally:
+        conn.close()
+
+
+def sync_local_password_after_recovery(
+    email: str,
+    new_password: str,
+    supabase_user_id: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Updates local Argon2id hash after verified Supabase password recovery for non-admin accounts."""
+    norm_email = (email or "").strip().lower()
+    if not norm_email:
+        return False, "Email is required."
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT user_id, role, supabase_user_id FROM users WHERE LOWER(email) = LOWER(?)", (norm_email,))
+        row = cur.fetchone()
+        if not row:
+            return True, "No local record to update."
+        if row["role"] == "admin":
+            return False, "Administrator password cannot be modified through patient recovery."
+        new_hash = hash_password(new_password)
+        sub_to_set = supabase_user_id or row["supabase_user_id"]
+        cur.execute(
+            """
+            UPDATE users
+            SET password_hash = ?, password_algo = 'argon2id', failed_login_attempts = 0,
+                supabase_user_id = COALESCE(supabase_user_id, ?)
+            WHERE user_id = ?
+            """,
+            (new_hash, sub_to_set, row["user_id"]),
+        )
+        conn.commit()
+        log_audit_event(row["user_id"], "PASSWORD_RESET_COMPLETED", "users", row["user_id"], f"Password reset synced for {norm_email}", severity="INFO")
+        return True, "Local credentials synchronized."
     finally:
         conn.close()
 
@@ -2222,6 +2457,20 @@ def archive_in_app_notification(notification_id: int, user_id: int) -> bool:
         cur = conn.cursor()
         cur.execute(
             "UPDATE notifications SET is_archived = 1, archived_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?",
+            (notification_id, user_id),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def delete_in_app_notification(notification_id: int, user_id: int) -> bool:
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "DELETE FROM notifications WHERE id = ? AND user_id = ?",
             (notification_id, user_id),
         )
         conn.commit()

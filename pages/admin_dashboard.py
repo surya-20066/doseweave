@@ -156,8 +156,8 @@ def render_admin_dashboard():
         </style>
     """, unsafe_allow_html=True)
 
-    # Header Bar + Visible Top Action Navbar (Back to Portal & Logout)
-    h_col1, h_col2, h_col3 = st.columns([3.4, 1.0, 0.9])
+    # Header Bar + Visible Top Action Navbar (Logout)
+    h_col1, h_col3 = st.columns([4.4, 0.9])
     with h_col1:
         st.markdown(f"""
             <div class="admin-header-bar" style="margin-bottom: 0.5rem;">
@@ -172,10 +172,6 @@ def render_admin_dashboard():
                 </div>
             </div>
         """, unsafe_allow_html=True)
-    with h_col2:
-        if st.button("🚪 Back to Portal", key="admin_top_portal", use_container_width=True):
-            st.session_state.current_page = "home"
-            st.rerun()
     with h_col3:
         if st.button("🔒 Logout", key="admin_top_logout", use_container_width=True, type="primary"):
             log_audit_event(
@@ -213,9 +209,6 @@ def render_admin_dashboard():
                 st.rerun()
 
         st.markdown("---")
-        if st.button("🚪 Back to Portal", use_container_width=True):
-            st.session_state.current_page = "home"
-            st.rerun()
         if st.button("🔒 Logout", use_container_width=True, type="secondary"):
             log_audit_event(
                 user_id=user["user_id"],
@@ -340,17 +333,18 @@ def _render_patient_profile_card(dossier: Dict[str, Any]):
 def _render_overview(user):
     st.markdown("### 📊 Overview")
     telemetry = admin_service.get_executive_telemetry()
+    u = telemetry["users"]
     c = telemetry["clinical"]
     sys = telemetry["system"]
 
-    # Row 1: Only 3 options — REGISTERED USERS (live patient count), CHANGE PASSWORD, SYSTEM STATUS
+    # Row 1: Only 3 options — REGISTERED USERS (live users count), CHANGE PASSWORD, SYSTEM STATUS
     c1, c2, c3 = st.columns(3)
     with c1:
         st.markdown(f"""
             <div class="admin-card" style="border-top: 3px solid #2563EB; min-height: 118px; display: flex; flex-direction: column; justify-content: space-between;">
                 <div class="admin-metric-label">REGISTERED USERS</div>
-                <div class="admin-metric-val">{c['total_patients']}</div>
-                <div class="admin-metric-sub">Active: {c.get('active_patients', c['total_patients'])} | New (7d): {c.get('new_patients_7d', 0)}</div>
+                <div class="admin-metric-val">{u['total']}</div>
+                <div class="admin-metric-sub">Active: {u['active']} | New (7d): {u['new_7d']}</div>
             </div>
         """, unsafe_allow_html=True)
 
@@ -493,7 +487,9 @@ def _render_users(user):
     try:
         cur = conn.cursor()
         base = """
-            SELECT user_id, full_name, email, role, status, is_verified, last_login, created_at
+            SELECT user_id, full_name, email,
+                   CASE WHEN LOWER(COALESCE(auth_provider, 'local')) = 'google' THEN 'Google' ELSE 'Email' END AS auth_method,
+                   role, status, is_verified, last_login, created_at
             FROM users WHERE 1=1
         """
         params = []

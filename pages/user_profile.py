@@ -17,6 +17,8 @@ from database.database import (
     get_patient_assessments,
     update_user_profile,
     change_user_password,
+    get_adherence_stats,
+    get_adherence_records,
     DB_PATH
 )
 
@@ -454,6 +456,32 @@ def render_user_profile():
                 st.markdown(f"**Time Zone:** `{patient.get('timezone') or 'UTC'}`")
         else:
             st.info("No patient profile created yet. Complete Step 1 to set your routine.")
+
+    # -------------------------------------------------------------------------
+    # 4B. MEDICATION ADHERENCE LOG & STATISTICS (Moved from AI Reminder)
+    # -------------------------------------------------------------------------
+    st.markdown("<div style='margin-top: 0.75rem;'></div>", unsafe_allow_html=True)
+    with st.expander("📊 Medication Adherence Log & Statistics", expanded=False):
+        if patient:
+            adh_stats = get_adherence_stats(patient["id"])
+            sc1, sc2, sc3, sc4 = st.columns(4)
+            with sc1:
+                st.metric("Adherence Rate", f"{adh_stats['adherence_rate']}%")
+            with sc2:
+                st.metric("Eligible Doses", adh_stats["total"])
+            with sc3:
+                st.metric("Confirmed Taken", adh_stats["taken"])
+            with sc4:
+                st.metric("Missed", adh_stats["missed"])
+
+            adh_records = get_adherence_records(patient["id"], limit=10)
+            if adh_records:
+                st.caption("Recent Patient Adherence Actions:")
+                for ar in adh_records:
+                    act_badge = "✓ TAKEN" if ar["action"] == "taken" else ("✕ MISSED" if ar["action"] == "missed" else "⏸️ SNOOZED")
+                    st.markdown(f"- **{ar['recorded_at']}**: {ar['medicine_name']} ({ar['scheduled_time']}) — `{act_badge}`: *{ar.get('notes', '')}*")
+        else:
+            st.info("Complete Step 1 to view medication adherence statistics.")
 
     # -------------------------------------------------------------------------
     # 5. NOTIFICATION SETTINGS (Moved from AI Reminder)

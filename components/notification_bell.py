@@ -12,6 +12,7 @@ from database.database import (
     get_user_in_app_notifications,
     mark_in_app_notification_read,
     mark_all_in_app_notifications_read,
+    delete_in_app_notification,
     get_patient_by_user,
 )
 from services.reminder_service import reminder_service
@@ -94,7 +95,7 @@ def _render_bell_inner(user_id: int):
                     )
                     st.caption(item.get("message", ""))
 
-                    b_cols = st.columns([1, 1, 1])
+                    b_cols = st.columns([1, 1, 1, 0.9])
                     with b_cols[0]:
                         if is_unread:
                             if st.button("Mark read", key=f"bell_read_{nid}", use_container_width=True):
@@ -118,6 +119,10 @@ def _render_bell_inner(user_id: int):
                                 mark_in_app_notification_read(nid, user_id, is_read=True)
                                 st.session_state.patient_dirty = True
                                 st.rerun()
+                    with b_cols[3]:
+                        if st.button("🗑️ Delete", key=f"bell_del_{nid}", use_container_width=True):
+                            delete_in_app_notification(nid, user_id)
+                            st.rerun()
 
         st.divider()
         if st.button("View All Notifications →", key="bell_view_all", type="primary", use_container_width=True):

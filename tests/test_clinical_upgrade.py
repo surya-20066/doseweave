@@ -234,6 +234,26 @@ class TestClinicalUpgrade(unittest.TestCase):
         self.assertEqual(r1["ml_prediction"]["risk_score"], r2["ml_prediction"]["risk_score"])
         self.assertEqual(r1["ml_prediction"]["model_confidence"], r2["ml_prediction"]["model_confidence"])
 
+    def test_24_dynamic_risk_scoring_and_prioritization(self):
+        p_low = self._base_patient(age=28, conditions=[], allergies=[])
+        m_low = [{"medicine_name": "Metformin", "strength": "500 mg", "prescribed_dosage": "500 mg", "actual_dosage": "500 mg", "frequency": "Once daily"}]
+        r_low = clinical_verification_service.run_full_clinical_assessment(p_low, m_low, [], [])["risk_scoring"]
+
+        r_missing = clinical_verification_service.run_full_clinical_assessment({"name": "Incomplete"}, [{"medicine_name": "UnknownNovelCompoundXYZ"}], [], [])["risk_scoring"]
+        self.assertGreater(r_missing["overall_risk_score"], r_low["overall_risk_score"])
+
+        m_major = [
+            {"medicine_name": "Warfarin", "strength": "5 mg", "prescribed_dosage": "5 mg", "frequency": "Once daily"},
+            {"medicine_name": "Aspirin", "strength": "81 mg", "prescribed_dosage": "81 mg", "frequency": "Once daily"},
+        ]
+        r_major = clinical_verification_service.run_full_clinical_assessment(self._base_patient(age=68), m_major, [], [])["risk_scoring"]
+        self.assertGreaterEqual(r_major["overall_risk_score"], 65.0)
+        self.assertIn(r_major["risk_level"], ("High", "Critical"))
+
+        r_crit = clinical_verification_service.run_full_clinical_assessment(p_low, m_low, [], [{"symptom_name": "Chest pain", "severity": "Severe"}])["risk_scoring"]
+        self.assertGreaterEqual(r_crit["overall_risk_score"], 85.0)
+        self.assertEqual(r_crit["risk_level"], "Critical")
+
 
 if __name__ == "__main__":
     unittest.main()

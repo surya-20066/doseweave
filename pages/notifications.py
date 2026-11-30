@@ -12,6 +12,7 @@ from database.database import (
     mark_in_app_notification_read,
     mark_all_in_app_notifications_read,
     archive_in_app_notification,
+    delete_in_app_notification,
     get_patient_by_user,
 )
 from components.header import render_header
@@ -140,6 +141,10 @@ def render_notifications_page():
                     if st.button("Archive", key=f"nc_arch_{nid}", use_container_width=True):
                         archive_in_app_notification(nid, user_id)
                         st.rerun()
+
+                if st.button("🗑️ Delete", key=f"nc_del_{nid}", use_container_width=True):
+                    delete_in_app_notification(nid, user_id)
+                    st.rerun()
 
             dose_id = item.get("related_dose_id")
             if dose_id and item.get("dose_status") in ("scheduled", "snoozed") and patient_id:

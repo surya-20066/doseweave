@@ -25,7 +25,16 @@ CREATE TABLE IF NOT EXISTS users (
     email_verified_at TIMESTAMP,
     email_verification_token_hash TEXT,
     email_verification_expires_at TIMESTAMP,
+    supabase_user_id TEXT,
+    auth_provider TEXT DEFAULT 'local',
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS oauth_pkce_states (
+    state TEXT PRIMARY KEY,
+    code_verifier TEXT NOT NULL,
+    flow TEXT DEFAULT 'oauth',
+    created_at REAL NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS patients (

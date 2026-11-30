@@ -6,6 +6,7 @@ Main Application Router and Layout Controller
 
 import os
 import streamlit as st
+import streamlit.components.v1 as components
 from dotenv import load_dotenv
 
 # Load environment variables once
@@ -90,8 +91,75 @@ def main():
     if "current_page" not in st.session_state:
         st.session_state.current_page = "home"
 
-    # Query param routing support (e.g., ?page=admin)
+    # Forward Supabase URL hash fragments (#access_token=...&type=recovery or #error=...)
+    # to query params on any landing route so password recovery links always work.
+    components.html(
+        """
+        <script>
+        (function() {
+            try {
+                var h = window.top.location.hash || "";
+                if (h && (h.indexOf("access_token=") !== -1 || h.indexOf("error=") !== -1 || h.indexOf("type=recovery") !== -1)) {
+                    var params = new URLSearchParams(h.substring(1));
+                    var qs = new URLSearchParams(window.top.location.search);
+                    params.forEach(function(v, k) { qs.set(k, v); });
+                    var target = window.top.location.pathname + "?" + qs.toString();
+                    window.top.location.replace(target);
+                }
+            } catch (e) {}
+        })();
+        </script>
+        """,
+        height=0,
+    )
+
+    # Query param routing support (e.g., ?page=admin) and Supabase OAuth / Recovery callbacks
     query_params = st.query_params
+    if "error_description" in query_params or "error" in query_params:
+        err_txt = str(query_params.get("error_description") or query_params.get("error") or "Authentication failed.")
+        st.session_state.auth_callback_error = err_txt
+        st.session_state.current_page = "login"
+        st.query_params.clear()
+        st.rerun()
+    elif "code" in query_params and "oauth_state" in query_params:
+        from services.supabase_auth_service import supabase_auth_service
+        res = supabase_auth_service.complete_google_oauth_login(
+            auth_code=str(query_params["code"]),
+            oauth_state=str(query_params["oauth_state"]),
+        )
+        st.query_params.clear()
+        if res.get("ok"):
+            u = res["user"]
+            st.session_state.user = u
+            st.session_state.user_id = u["user_id"]
+            st.session_state.supabase_access_token = res.get("access_token", "")
+            st.session_state.supabase_refresh_token = res.get("refresh_token", "")
+            st.session_state.current_page = "process"
+            st.session_state.process_step = 1
+        else:
+            st.session_state.auth_callback_error = res.get("error", "Google authentication failed.")
+            st.session_state.auth_callback_error_code = res.get("error_code", "")
+            st.session_state.current_page = "login"
+        st.rerun()
+    elif "token_hash" in query_params and query_params.get("type") == "recovery":
+        from services.supabase_auth_service import supabase_auth_service
+        v_res = supabase_auth_service.verify_recovery_token_hash(str(query_params["token_hash"]))
+        st.query_params.clear()
+        if v_res.get("ok"):
+            st.session_state.recovery_access_token = v_res["access_token"]
+            st.session_state.auth_tab = "Reset Password"
+        else:
+            st.session_state.auth_callback_error = v_res.get("error", "Invalid or expired password reset link.")
+            st.session_state.auth_tab = "Forgot Password"
+        st.session_state.current_page = "login"
+        st.rerun()
+    elif "access_token" in query_params and query_params.get("type") == "recovery":
+        st.session_state.recovery_access_token = str(query_params["access_token"])
+        st.session_state.auth_tab = "Reset Password"
+        st.session_state.current_page = "login"
+        st.query_params.clear()
+        st.rerun()
+
     if "page" in query_params:
         qp = query_params["page"].lower()
         if qp == "admin" and st.session_state.current_page != "admin":
@@ -109,9 +177,18 @@ def main():
     # Before login: only 'home' and 'login' allowed.
     # If visitor tries to access protected patient features, redirect to login.
     PROTECTED_PAGES = {"process", "dashboard", "patient_info", "risk_prediction", "ai_reminder", "ai_analysis", "nearby_hospitals", "profile", "notifications"}
-    if current_page in PROTECTED_PAGES and not st.session_state.user:
-        st.session_state.current_page = "login"
-        st.info("🔒 Please log in to access the clinical process and patient safety records.")
+    if current_page in PROTECTED_PAGES:
+        from database.database import validate_active_user_session
+        sess_user = st.session_state.get("user")
+        verified_sess = validate_active_user_session(sess_user.get("user_id") if isinstance(sess_user, dict) else None)
+        if not verified_sess:
+            st.session_state.user = None
+            st.session_state.pop("user_id", None)
+            st.session_state.current_page = "login"
+            current_page = "login"
+            st.info("🔒 Please log in with a registered, active DoseWeave account to access protected features.")
+        else:
+            st.session_state.user = verified_sess
 
     # Render Professional Top Navigation Bar for patient portal
     render_top_nav()

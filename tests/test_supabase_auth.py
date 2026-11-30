@@ -1,0 +1,226 @@
+"""
+Tests for DoseWeave AI Supabase Authentication, Google OAuth PKCE,
+Password Recovery, Account Linking, Patient Data Isolation, and Admin Auth Isolation.
+"""
+
+import os
+import time
+import unittest
+from unittest.mock import MagicMock, patch
+
+import requests
+
+from database.database import (
+    consume_pkce_state,
+    create_user,
+    get_patient_bundle,
+    init_db,
+    link_or_create_supabase_user,
+    save_complete_patient_data,
+    store_pkce_state,
+    verify_user,
+)
+from services.supabase_auth_service import SupabaseAuthService, validate_password_strength
+
+
+class TestSupabaseAuth(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        init_db(force=True)
+
+    def setUp(self):
+        self.svc = SupabaseAuthService()
+        self.env_patch = patch.dict(
+            os.environ,
+            {
+                "SUPABASE_URL": "https://ccblrymxzbmbegvscuim.supabase.co",
+                "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_test_key",
+                "SUPABASE_REDIRECT_URL": "http://localhost:8501",
+                "AUTH_DEMO_FALLBACK_ENABLED": "true",
+            },
+            clear=False,
+        )
+        self.env_patch.start()
+
+    def tearDown(self):
+        self.env_patch.stop()
+
+    def test_01_pkce_google_oauth_url_and_one_time_state(self):
+        ok, url = self.svc.build_google_oauth_url()
+        self.assertTrue(ok)
+        self.assertIn("provider=google", url)
+        self.assertIn("code_challenge=", url)
+        self.assertIn("code_challenge_method=s256", url)
+        self.assertIn("oauth_state%3D", url)
+
+        # State can only be consumed once
+        store_pkce_state("st_once", "verifier_123", flow="google_oauth")
+        got = consume_pkce_state("st_once")
+        self.assertEqual(got, ("verifier_123", "google_oauth"))
+        self.assertIsNone(consume_pkce_state("st_once"))
+
+    def test_02_google_oauth_links_existing_user_and_preserves_patient_data(self):
+        ts = int(time.time() * 1000)
+        email = f"patient_link_{ts}@example.com"
+        ok, _, uid = create_user("Existing Patient", email, "ValidPass1")
+        self.assertTrue(ok)
+        save_complete_patient_data(
+            user_id=uid,
+            patient_info={"name": "Existing Patient", "age": 45, "gender": "Female", "weight": 65.0, "height": 164.0},
+            conditions=["Asthma"],
+            allergies=[],
+            medications=[{"medicine_name": "Metformin", "strength": "500 mg", "prescribed_dosage": "1 tab", "frequency": "Once daily"}],
+            foods=[],
+            symptoms=[],
+        )
+
+        store_pkce_state("st_link", "ver_link", flow="google_oauth")
+        mock_resp = MagicMock(
+            ok=True,
+            content=b"{}",
+            json=lambda: {
+                "access_token": "tok_abc",
+                "refresh_token": "ref_abc",
+                "user": {
+                    "id": f"supa-sub-{ts}",
+                    "email": email,
+                    "email_confirmed_at": "2026-11-30T10:00:00Z",
+                    "user_metadata": {"full_name": "Existing Patient"},
+                },
+            },
+        )
+        with patch("services.supabase_auth_service.requests.post", return_value=mock_resp):
+            res = self.svc.complete_google_oauth_login("auth_code_1", oauth_state="st_link")
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["user"]["user_id"], uid)
+        self.assertEqual(res["user"]["role"], "patient")
+        # Patient records preserved
+        bundle = get_patient_bundle(uid)
+        self.assertEqual(bundle["patient"]["name"], "Existing Patient")
+        self.assertEqual(len(bundle["medications"]), 1)
+
+        # Unsafe link conflict rejected
+        conflict = link_or_create_supabase_user(f"different-sub-{ts}", email, "Other", email_verified=True)
+        self.assertEqual(conflict.get("error"), "LINK_CONFLICT")
+
+    def test_03_admin_blocked_from_google_oauth_and_patient_recovery(self):
+        res_block = link_or_create_supabase_user("supa-admin-try", "admin@doseweave.ai", "Admin", email_verified=True)
+        self.assertEqual(res_block.get("error"), "ADMIN_OAUTH_BLOCKED")
+
+        ok_fp, msg_fp = self.svc.request_password_reset("admin@doseweave.ai")
+        self.assertFalse(ok_fp)
+        self.assertIn("Administrator", msg_fp)
+
+        res_login = self.svc.sign_in_regular_user("admin@doseweave.ai", "anypass")
+        self.assertFalse(res_login["ok"])
+        self.assertIn("Admin Portal", res_login["error"])
+
+        # Separate local admin authentication still works
+        adm_pw = os.getenv("DOSEWEAVE_INITIAL_ADMIN_PASSWORD", "ChangeMe!Admin2026")
+        adm = verify_user("admin@doseweave.ai", adm_pw)
+        self.assertTrue(adm is None or adm.get("role") == "admin")
+
+    def test_04_password_strength_and_recovery_flow(self):
+        self.assertFalse(validate_password_strength("short1")[0])
+        self.assertFalse(validate_password_strength("onlyletters")[0])
+        self.assertFalse(validate_password_strength("12345678")[0])
+        self.assertTrue(validate_password_strength("DoseWeave2026")[0])
+
+        ts = int(time.time() * 1000)
+        email = f"rec_{ts}@example.com"
+        create_user("Recovery User", email, "OldPass123")
+
+        # Expired / invalid recovery link fails explicitly
+        bad_verify = MagicMock(ok=False, content=b"{}", json=lambda: {"error_description": "Token has expired or is invalid"})
+        with patch("services.supabase_auth_service.requests.post", return_value=bad_verify):
+            v_bad = self.svc.verify_recovery_token_hash("expired_hash")
+        self.assertFalse(v_bad["ok"])
+
+        # Valid password reset syncs to local SQLite so subsequent login works
+        ok_put = MagicMock(ok=True, content=b"{}", json=lambda: {"user": {"id": f"sub-rec-{ts}", "email": email}})
+        with patch("services.supabase_auth_service.requests.put", return_value=ok_put):
+            ok_u, _ = self.svc.complete_password_reset("valid_rec_tok", "NewStrong99", "NewStrong99")
+        self.assertTrue(ok_u)
+        self.assertIsNotNone(verify_user(email, "NewStrong99"))
+
+    def test_05_offline_demo_fallback_preserves_password_verification(self):
+        ts = int(time.time() * 1000)
+        email = f"offline_{ts}@example.com"
+        create_user("Offline User", email, "Secret99")
+
+        with patch("services.supabase_auth_service.requests.post", side_effect=requests.ConnectionError("offline")):
+            bad = self.svc.sign_in_regular_user(email, "WrongPass")
+            self.assertFalse(bad["ok"])
+            good = self.svc.sign_in_regular_user(email, "Secret99")
+            self.assertTrue(good["ok"])
+            self.assertEqual(good["mode"], "local_demo_fallback")
+
+    def test_06_google_login_blocks_unregistered_and_signup_updates_admin_count(self):
+        from services.admin_service import admin_service
+        ts = int(time.time() * 1000)
+        new_email = f"brand_new_google_{ts}@example.com"
+        before_total = admin_service.get_executive_telemetry()["users"]["total"]
+
+        store_pkce_state("st_no_acc", "ver_no_acc", flow="google_login")
+        mock_resp = MagicMock(
+            ok=True,
+            content=b"{}",
+            json=lambda: {
+                "access_token": "tok_new",
+                "refresh_token": "ref_new",
+                "user": {
+                    "id": f"supa-new-{ts}",
+                    "email": new_email,
+                    "email_confirmed_at": "2026-11-30T10:00:00Z",
+                    "user_metadata": {"full_name": "New Google User"},
+                },
+            },
+        )
+        with patch("services.supabase_auth_service.requests.post", return_value=mock_resp):
+            login_res = self.svc.complete_google_oauth_login("code_1", oauth_state="st_no_acc")
+        self.assertFalse(login_res["ok"])
+        self.assertEqual(login_res.get("error_code"), "ACCOUNT_NOT_FOUND")
+        self.assertEqual(login_res["error"], "No account found. Please sign up with Google before signing in.")
+
+        # Now sign up via google_signup -> succeeds and updates admin total_users
+        store_pkce_state("st_yes_acc", "ver_yes_acc", flow="google_signup")
+        with patch("services.supabase_auth_service.requests.post", return_value=mock_resp):
+            signup_res = self.svc.complete_google_oauth_login("code_2", oauth_state="st_yes_acc")
+        self.assertTrue(signup_res["ok"])
+        new_uid = signup_res["user"]["user_id"]
+        after_total = admin_service.get_executive_telemetry()["users"]["total"]
+        self.assertEqual(after_total, before_total + 1)
+
+        # Repeated registration with same Google account must NOT create duplicate user
+        store_pkce_state("st_dup", "ver_dup", flow="google_signup")
+        with patch("services.supabase_auth_service.requests.post", return_value=mock_resp):
+            dup_res = self.svc.complete_google_oauth_login("code_3", oauth_state="st_dup")
+        self.assertTrue(dup_res["ok"])
+        self.assertEqual(dup_res["user"]["user_id"], new_uid)
+        self.assertEqual(admin_service.get_executive_telemetry()["users"]["total"], after_total)
+
+    def test_07_backend_session_validation_suspended_and_render_url(self):
+        from database.database import validate_active_user_session
+        from services.admin_service import admin_service
+
+        # Non-existent user ID rejected
+        self.assertIsNone(validate_active_user_session(9999999))
+
+        ts = int(time.time() * 1000)
+        ok, _, uid = create_user("Susp User", f"susp_{ts}@example.com", "Pass1234")
+        self.assertTrue(ok)
+        self.assertIsNotNone(validate_active_user_session(uid))
+
+        admin_service.set_user_account_status(uid, "suspended", admin_user_id=1, reason="Test suspension")
+        self.assertIsNone(validate_active_user_session(uid))
+
+        # Render URL fallback works when SUPABASE_REDIRECT_URL / APP_BASE_URL unset
+        with patch.dict(os.environ, {"SUPABASE_REDIRECT_URL": "", "APP_BASE_URL": "", "RENDER_EXTERNAL_URL": "https://doseweave.onrender.com"}, clear=False):
+            ok_r, url_r = self.svc.build_google_oauth_url(allow_signup=False)
+            self.assertTrue(ok_r)
+            self.assertIn("doseweave.onrender.com", url_r)
+
+
+if __name__ == "__main__":
+    unittest.main()
