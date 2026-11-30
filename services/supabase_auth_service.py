@@ -62,12 +62,16 @@ class SupabaseAuthService:
     def _config(self) -> Tuple[str, str, str, bool]:
         url = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
         key = os.getenv("SUPABASE_PUBLISHABLE_KEY", "").strip()
+        render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
         redirect = (
             os.getenv("SUPABASE_REDIRECT_URL", "").strip()
             or os.getenv("APP_BASE_URL", "").strip()
-            or os.getenv("RENDER_EXTERNAL_URL", "").strip()
+            or render_url
             or "http://localhost:8501"
         ).rstrip("/")
+        # Never redirect to localhost when running in Render production
+        if render_url and ("localhost" in redirect or "127.0.0.1" in redirect):
+            redirect = render_url
         demo_fallback = os.getenv("AUTH_DEMO_FALLBACK_ENABLED", "true").strip().lower() in ("1", "true", "yes")
         return url, key, redirect, demo_fallback
 

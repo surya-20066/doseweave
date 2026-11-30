@@ -81,7 +81,14 @@ def get_maps_base_url() -> str:
 
 def get_app_base_url() -> str:
     """Returns the configured exact origin of the host Streamlit application."""
-    raw = os.getenv("APP_BASE_URL", "http://localhost:8501").strip().rstrip("/")
+    render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+    raw = (
+        os.getenv("APP_BASE_URL", "").strip()
+        or render_url
+        or "http://localhost:8501"
+    ).rstrip("/")
+    if render_url and ("localhost" in raw or "127.0.0.1" in raw):
+        raw = render_url
     parsed = urlparse(raw)
     if parsed.scheme in ("http", "https") and parsed.netloc:
         return f"{parsed.scheme}://{parsed.netloc}"

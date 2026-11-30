@@ -23,7 +23,11 @@ class EmailService:
         from_email = (os.getenv("SMTP_FROM_EMAIL") or os.getenv("SMTP_FROM") or username or "noreply@doseweave.ai").strip()
         use_tls = os.getenv("SMTP_USE_TLS", "true").strip().lower() in ("1", "true", "yes")
         timeout = int(os.getenv("SMTP_TIMEOUT_SECONDS", "15") or 15)
-        base_url = os.getenv("APP_BASE_URL", "http://localhost:8501").strip().rstrip("/")
+        base_url = (
+            os.getenv("APP_BASE_URL", "").strip()
+            or os.getenv("RENDER_EXTERNAL_URL", "").strip()
+            or "http://localhost:8501"
+        ).rstrip("/")
         return {
             "host": host,
             "port": int(port_raw) if port_raw.isdigit() else 587,

@@ -215,11 +215,18 @@ class TestSupabaseAuth(unittest.TestCase):
         admin_service.set_user_account_status(uid, "suspended", admin_user_id=1, reason="Test suspension")
         self.assertIsNone(validate_active_user_session(uid))
 
-        # Render URL fallback works when SUPABASE_REDIRECT_URL / APP_BASE_URL unset
+        # Render URL fallback works when SUPABASE_REDIRECT_URL / APP_BASE_URL unset OR even if localhost leaked
         with patch.dict(os.environ, {"SUPABASE_REDIRECT_URL": "", "APP_BASE_URL": "", "RENDER_EXTERNAL_URL": "https://doseweave.onrender.com"}, clear=False):
             ok_r, url_r = self.svc.build_google_oauth_url(allow_signup=False)
             self.assertTrue(ok_r)
             self.assertIn("doseweave.onrender.com", url_r)
+            self.assertNotIn("localhost", url_r)
+
+        with patch.dict(os.environ, {"SUPABASE_REDIRECT_URL": "http://localhost:8501", "APP_BASE_URL": "http://localhost:8501", "RENDER_EXTERNAL_URL": "https://doseweave.onrender.com"}, clear=False):
+            ok_r2, url_r2 = self.svc.build_google_oauth_url(allow_signup=True)
+            self.assertTrue(ok_r2)
+            self.assertIn("doseweave.onrender.com", url_r2)
+            self.assertNotIn("localhost", url_r2)
 
 
 if __name__ == "__main__":
