@@ -1,6 +1,9 @@
 # Environment variables & secrets
 .env
 .env.local
+maps/.env
+maps/.env.local
+*.enc
 
 # Python cache & artifacts
 __pycache__/
@@ -9,9 +12,6 @@ __pycache__/
 *.so
 .pytest_cache/
 
-# Model weights & binaries (optional to gitignore large models)
-models/saved/*.pkl
-
 # Virtual environments
 venv/
 .venv/
@@ -19,22 +19,24 @@ venv/
 env/
 myenv/
 
-# Model weights & runtime indexes
-models/saved/*.pkl
-models/saved/*.onnx
-models/saved/*.npz
-models/saved/*.parquet
+# Runtime datasets & ML partitions (restored via versioned GitHub Release / backup)
+data/clinical_knowledge.db
+data/scheduling_knowledge.parquet
 data/ml_partitions/
 
-# SQLite databases
+# SQLite databases (contain PII / local state — use encrypted backup)
 *.db
 *.sqlite3
 data/*.db
+
+# Node build/dependencies
+maps/node_modules/
+maps/.output/
 
 # OS files
 .DS_Store
 Thumbs.db
 
-# Local clinical dataset handover archive (raw datasets >900MB)
+# Local clinical dataset handover archive (restored via versioned backup/release)
 DoseWeave_COMPLETE_HANDOVER/
 

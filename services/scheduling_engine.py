@@ -379,15 +379,17 @@ class SchedulingEngine:
         return resolved_meds, needing_info
 
     def _get_food_rule_for_drug(self, med_name: str) -> Optional[str]:
-        """Checks handover scheduling_knowledge.parquet RULE_SUPPORTED food instructions if available."""
+        """Checks scheduling_knowledge.parquet RULE_SUPPORTED food instructions if available."""
         if self._food_rules_cache is None:
             self._food_rules_cache = {}
             try:
-                sk_path = os.path.join(
-                    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                    "DoseWeave_COMPLETE_HANDOVER", "data", "integrated", "scheduling_knowledge.parquet"
-                )
-                if os.path.exists(sk_path):
+                root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                candidates = [
+                    os.path.join(root_dir, "data", "scheduling_knowledge.parquet"),
+                    os.path.join(root_dir, "DoseWeave_COMPLETE_HANDOVER", "data", "integrated", "scheduling_knowledge.parquet"),
+                ]
+                sk_path = next((p for p in candidates if os.path.exists(p)), None)
+                if sk_path:
                     import pandas as pd
                     df = pd.read_parquet(sk_path, columns=["drug_a_name", "rule_status", "food_instructions"])
                     df = df[(df["rule_status"] == "RULE_SUPPORTED") & (df["food_instructions"].notna())]

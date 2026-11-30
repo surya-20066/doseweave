@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0",
+  "release_tag": "v1.0.0-runtime",
+  "repo": "surya-20066/doseweave",
+  "python_version": "3.14.2",
+  "node_version": "24.14.0",
+  "runtime_bundle": "doseweave-runtime-v1.0.0.zip",
+  "research_bundle": "doseweave-research-handover-v1.0.0.zip",
+  "artifacts": {
+    "models/saved/pill_embedder.onnx": {
+      "bytes": 11870693,
+      "sha256": "7e03eec170c17e25ab27bcf284d9b419fcdab5a46fd3766ca7683e314e95214d",
+      "storage": "git_lfs"
+    },
+    "models/saved/pill_reference_index.npz": {
+      "bytes": 5136007,
+      "sha256": "3b69a92f9d7720bff927e7b7d7570281d267172adcccddcabfbdb6a634c14a67",
+      "storage": "git_lfs"
+    },
+    "models/saved/pill_reference_meta.parquet": {
+      "bytes": 106332,
+      "sha256": "94fe6f56d8a56dff8adfa6ea2863e0039559adf88a1fcb047f111b818d0cbb9d",
+      "storage": "git_lfs"
+    },
+    "models/saved/risk_model.pkl": {
+      "bytes": 130360,
+      "sha256": "edd5ca599bc80e0cb1e6642a200d06611f5f7e866b00870d396f409abae31479",
+      "storage": "git_lfs"
+    },
+    "models/saved/preprocessor.pkl": {
+      "bytes": 5866,
+      "sha256": "d10300fe8574611575c05f1306f5a6d34ace316329d6c48440c247ce430f8d31",
+      "storage": "git_lfs"
+    },
+    "data/clinical_knowledge.db": {
+      "bytes": 131305472,
+      "sha256": "8415a124ac330836efe7eb7870c156e9693aeccd37bb850cc8c4eceade3f0d06",
+      "storage": "github_release_runtime"
+    },
+    "data/scheduling_knowledge.parquet": {
+      "bytes": 1882679,
+      "sha256": "3eb7335b7ca6626bbf785936ebd1a077d59edc8aa1fca11c7d2771356e89450e",
+      "storage": "github_release_runtime"
+    }
+  },
+  "bundles": {
+    "doseweave-runtime-v1.0.0.zip": {
+      "bytes": 33012692,
+      "sha256": "e514b1cc0797d22d83455c9e04576da2660142c8eeddabbeedbe827fb0986bfc"
+    },
+    "doseweave-research-handover-v1.0.0.zip": {
+      "bytes": 988600970,
+      "sha256": "7147dee1aac5a68e6b5e72567f369c76adf940addadb751d8c26de6c4713d892"
+    }
+  }
+}

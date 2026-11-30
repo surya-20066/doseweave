@@ -1,77 +1,238 @@
 """
-DoseWeave AI - Portable Runtime Setup & Database Initialization Script
-Initializes the application database, builds clinical_knowledge.db if the handover
-datasets are present, or unpacks a redistributable runtime artifact archive if provided.
+DoseWeave AI - Portable Runtime Setup, Artifact Restoration & Integrity Verifier
+Restores runtime datasets from versioned GitHub Releases (supports public & private
+authenticated downloads), verifies SHA-256 checksums for all trained models and
+clinical databases against artifacts/manifest.json, prepares .env templates, and
+initializes data/doseweave.db.
 """
 
+import argparse
+import hashlib
+import json
 import os
+import shutil
+import subprocess
 import sys
 import zipfile
-import urllib.request
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT_DIR)
 
-from database.database import init_db
-from services.build_clinical_knowledge_index import KNOWLEDGE_DB_PATH, HANDOVER_DATA_DIR, build_knowledge_index
-from models.predict import MODEL_PATH, PREPROCESSOR_PATH
+MANIFEST_PATH = os.path.join(ROOT_DIR, "artifacts", "manifest.json")
 
 
-def setup_runtime(artifact_url: str = None):
-    print("=== DoseWeave AI Runtime Setup ===")
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def load_manifest() -> dict:
+    if not os.path.exists(MANIFEST_PATH):
+        raise FileNotFoundError(f"Missing artifact manifest: {MANIFEST_PATH}")
+    with open(MANIFEST_PATH, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _get_github_token() -> str:
+    for env_key in ("GITHUB_TOKEN", "GH_TOKEN"):
+        val = os.getenv(env_key, "").strip()
+        if val:
+            return val
+    try:
+        out = subprocess.check_output(
+            ["git", "credential", "fill"],
+            input="protocol=https\nhost=github.com\n\n",
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        for ln in out.splitlines():
+            if ln.startswith("password="):
+                return ln.split("=", 1)[1].strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _download_release_asset(repo: str, tag: str, asset_name: str, dest_path: str, custom_url: str = "") -> None:
+    import requests
+
+    token = _get_github_token()
+    headers = {"User-Agent": "DoseWeave-Setup/1.0"}
+
+    if custom_url:
+        if token and "github.com" in custom_url:
+            headers["Authorization"] = f"token {token}"
+        print(f"Downloading {asset_name} from {custom_url}...")
+        with requests.get(custom_url, headers=headers, stream=True, timeout=120) as resp:
+            resp.raise_for_status()
+            with open(dest_path, "wb") as out_f:
+                for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                    if chunk:
+                        out_f.write(chunk)
+        return
+
+    api_url = f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
+    api_headers = {**headers, "Accept": "application/vnd.github+json"}
+    if token:
+        api_headers["Authorization"] = f"token {token}"
+
+    resp = requests.get(api_url, headers=api_headers, timeout=30)
+    if resp.status_code == 404 and not token:
+        raise RuntimeError(
+            f"Release {tag} not accessible anonymously (private repo or missing release). "
+            "Set GITHUB_TOKEN / GH_TOKEN or sign in with Git Credential Manager."
+        )
+    resp.raise_for_status()
+    release_data = resp.json()
+
+    asset = next((a for a in release_data.get("assets", []) if a.get("name") == asset_name), None)
+    if not asset:
+        raise FileNotFoundError(f"Asset '{asset_name}' not found in GitHub Release '{tag}'.")
+
+    dl_url = asset["url"] if token else asset["browser_download_url"]
+    dl_headers = {**headers}
+    if token:
+        dl_headers["Authorization"] = f"token {token}"
+        dl_headers["Accept"] = "application/octet-stream"
+
+    print(f"Downloading {asset_name} ({asset.get('size', 0):,} bytes) from release {tag}...")
+    with requests.get(dl_url, headers=dl_headers, stream=True, timeout=300) as dl_resp:
+        dl_resp.raise_for_status()
+        with open(dest_path, "wb") as out_f:
+            for chunk in dl_resp.iter_content(chunk_size=1024 * 1024):
+                if chunk:
+                    out_f.write(chunk)
+
+
+def verify_all_artifacts(manifest: dict, strict: bool = True) -> bool:
+    ok = True
+    print("\n=== Verifying Runtime Artifact Integrity (SHA-256) ===")
+    for rel_path, meta in manifest.get("artifacts", {}).items():
+        full_path = os.path.join(ROOT_DIR, rel_path.replace("/", os.sep))
+        if not os.path.exists(full_path):
+            print(f"[MISSING] {rel_path}")
+            ok = False
+            continue
+        actual_size = os.path.getsize(full_path)
+        expected_size = int(meta["bytes"])
+        if actual_size != expected_size:
+            print(f"[SIZE MISMATCH] {rel_path}: expected {expected_size:,}, got {actual_size:,}")
+            ok = False
+            continue
+        actual_sha = sha256_file(full_path)
+        expected_sha = meta["sha256"]
+        if actual_sha != expected_sha:
+            print(f"[CHECKSUM MISMATCH] {rel_path}: expected {expected_sha}, got {actual_sha}")
+            ok = False
+            continue
+        print(f"[OK] {rel_path} ({actual_size:,} bytes, sha256={actual_sha[:12]}...)")
+
+    if not ok and strict:
+        raise RuntimeError(
+            "One or more required runtime artifacts are missing or corrupted. "
+            "Run `git lfs pull` and `python scripts/setup_runtime.py` to restore exact artifacts."
+        )
+    return ok
+
+
+def ensure_env_templates() -> None:
+    for env_rel, example_rel in [(".env", ".env.example"), ("maps/.env", "maps/.env.example")]:
+        env_p = os.path.join(ROOT_DIR, env_rel.replace("/", os.sep))
+        ex_p = os.path.join(ROOT_DIR, example_rel.replace("/", os.sep))
+        if not os.path.exists(env_p) and os.path.exists(ex_p):
+            shutil.copy2(ex_p, env_p)
+            print(f"[INFO] Created {env_rel} from {example_rel} — populate credentials before production use.")
+
+
+def setup_runtime(
+    artifact_url: str = "",
+    verify_only: bool = False,
+    strict: bool = True,
+    include_research: bool = False,
+):
+    print("=== DoseWeave AI Portable Runtime Setup ===")
     os.makedirs(os.path.join(ROOT_DIR, "data"), exist_ok=True)
     os.makedirs(os.path.join(ROOT_DIR, "models", "saved"), exist_ok=True)
 
-    # 1. Initialize SQLite application database
-    init_db(force=True)
-    print("[OK] Application database initialized (data/doseweave.db)")
+    manifest = load_manifest()
+    repo = manifest["repo"]
+    tag = manifest["release_tag"]
+    runtime_bundle = manifest["runtime_bundle"]
+    research_bundle = manifest.get("research_bundle", "")
 
-    # 2. Optional redistributable runtime bundle download (only if URL explicitly supplied)
-    url = artifact_url or os.getenv("DOSEWEAVE_ARTIFACT_URL", "").strip()
-    if url and (not os.path.exists(KNOWLEDGE_DB_PATH) or not os.path.exists(MODEL_PATH)):
-        zip_path = os.path.join(ROOT_DIR, "data", "runtime_bundle.zip")
-        print(f"Downloading runtime artifacts from {url}...")
-        urllib.request.urlretrieve(url, zip_path)
+    if verify_only:
+        verify_all_artifacts(manifest, strict=strict)
+        return
+
+    ensure_env_templates()
+
+    # 1. Restore runtime bundle (clinical_knowledge.db + scheduling_knowledge.parquet) if missing
+    need_runtime_bundle = any(
+        not os.path.exists(os.path.join(ROOT_DIR, p.replace("/", os.sep)))
+        for p, m in manifest.get("artifacts", {}).items()
+        if m.get("storage") == "github_release_runtime"
+    )
+    if need_runtime_bundle:
+        zip_path = os.path.join(ROOT_DIR, "data", runtime_bundle)
+        url = (artifact_url or os.getenv("DOSEWEAVE_ARTIFACT_URL", "")).strip()
+        _download_release_asset(repo, tag, runtime_bundle, zip_path, custom_url=url)
+        expected_bundle_sha = manifest.get("bundles", {}).get(runtime_bundle, {}).get("sha256")
+        if expected_bundle_sha:
+            got_sha = sha256_file(zip_path)
+            if got_sha != expected_bundle_sha:
+                os.remove(zip_path)
+                raise RuntimeError(f"Downloaded {runtime_bundle} failed SHA-256 check ({got_sha} != {expected_bundle_sha}).")
         with zipfile.ZipFile(zip_path, "r") as zf:
             zf.extractall(ROOT_DIR)
         os.remove(zip_path)
-        print("[OK] Runtime artifacts extracted.")
+        print(f"[OK] Extracted {runtime_bundle}")
 
-    # 3. Build clinical_knowledge.db from handover package if available and DB missing
-    if not os.path.exists(KNOWLEDGE_DB_PATH):
-        if os.path.exists(HANDOVER_DATA_DIR):
-            print("Building clinical_knowledge.db from DoseWeave_COMPLETE_HANDOVER...")
-            build_knowledge_index(force=True)
-        else:
-            print("[WARN] DoseWeave_COMPLETE_HANDOVER not present and no DOSEWEAVE_ARTIFACT_URL supplied.")
-            print("       App will start in degraded mode (curated rules only; knowledge index unavailable).")
-    else:
-        print(f"[OK] Clinical knowledge DB ready ({os.path.getsize(KNOWLEDGE_DB_PATH):,} bytes)")
+    # 2. Optional full research/handover restoration
+    if include_research and research_bundle:
+        handover_dir = os.path.join(ROOT_DIR, "DoseWeave_COMPLETE_HANDOVER")
+        ml_part_dir = os.path.join(ROOT_DIR, "data", "ml_partitions")
+        if not os.path.exists(handover_dir) or not os.path.exists(ml_part_dir):
+            res_zip = os.path.join(ROOT_DIR, "data", research_bundle)
+            _download_release_asset(repo, tag, research_bundle, res_zip)
+            expected_res_sha = manifest.get("bundles", {}).get(research_bundle, {}).get("sha256")
+            if expected_res_sha:
+                got_sha = sha256_file(res_zip)
+                if got_sha != expected_res_sha:
+                    os.remove(res_zip)
+                    raise RuntimeError(f"Downloaded {research_bundle} failed SHA-256 check.")
+            with zipfile.ZipFile(res_zip, "r") as zf:
+                zf.extractall(ROOT_DIR)
+            os.remove(res_zip)
+            print(f"[OK] Extracted {research_bundle}")
 
-    # 4. Check ML artifacts
-    if os.path.exists(MODEL_PATH) and os.path.exists(PREPROCESSOR_PATH):
-        print(f"[OK] ML artifacts ready (model={os.path.getsize(MODEL_PATH):,} bytes, preprocessor={os.path.getsize(PREPROCESSOR_PATH):,} bytes)")
-    else:
-        print("[WARN] ML model artifacts not found in models/saved/. Experimental ML predictions will be marked Unavailable.")
+    # 3. Verify all runtime model + clinical DB artifacts strictly
+    verify_all_artifacts(manifest, strict=strict)
 
-    # 5. Check ONNX pill recognition artifacts
-    pill_onnx = os.path.join(ROOT_DIR, "models", "saved", "pill_embedder.onnx")
-    pill_index = os.path.join(ROOT_DIR, "models", "saved", "pill_reference_index.npz")
-    pill_meta = os.path.join(ROOT_DIR, "models", "saved", "pill_reference_meta.parquet")
-    pill_manifest = os.path.join(ROOT_DIR, "models", "saved", "pill_recognition_manifest.json")
-    if all(os.path.exists(p) for p in (pill_onnx, pill_index, pill_meta, pill_manifest)):
-        print(
-            f"[OK] Pill ONNX recognition artifacts ready "
-            f"(onnx={os.path.getsize(pill_onnx):,} bytes, index={os.path.getsize(pill_index):,} bytes)"
-        )
-    else:
-        print("[WARN] Pill ONNX recognition artifacts not found in models/saved/. Local visual pill retrieval will be unavailable.")
+    # 4. Initialize SQLite application database (safe if doseweave.db was already restored)
+    from database.database import init_db
+    init_db(force=True)
+    print("[OK] Application database ready (data/doseweave.db)")
 
-    # 6. Check SMTP Email Configuration (never prints credentials)
+    # 5. Report SMTP status without printing any secrets
     from services.email_service import email_service
     smtp_ok, smtp_msg = email_service.is_configured()
     print(f"[{'OK' if smtp_ok else 'INFO'}] Email delivery: {smtp_msg}")
 
 
 if __name__ == "__main__":
-    setup_runtime()
+    parser = argparse.ArgumentParser(description="DoseWeave AI Runtime Setup & Integrity Verifier")
+    parser.add_argument("--artifact-url", default="", help="Optional direct URL for runtime bundle zip")
+    parser.add_argument("--verify-only", action="store_true", help="Only verify SHA-256 checksums of runtime artifacts")
+    parser.add_argument("--non-strict", action="store_true", help="Warn instead of failing on missing artifacts")
+    parser.add_argument("--include-research", action="store_true", help="Also restore DoseWeave_COMPLETE_HANDOVER & data/ml_partitions")
+    args = parser.parse_args()
+    setup_runtime(
+        artifact_url=args.artifact_url,
+        verify_only=args.verify_only,
+        strict=not args.non_strict,
+        include_research=args.include_research,
+    )
