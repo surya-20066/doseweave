@@ -7,6 +7,7 @@ while preserving SQLite for all patient records and keeping Admin auth separate.
 
 import base64
 import hashlib
+import hmac
 import os
 import re
 import secrets
@@ -22,6 +23,7 @@ except ImportError:
     pass
 
 from database.database import (
+    consume_latest_pkce_state_for_browser,
     consume_pkce_state,
     create_user,
     get_db_connection,
@@ -102,19 +104,54 @@ class SupabaseAuthService:
     # -------------------------------------------------------------------------
     # 1. GOOGLE OAUTH (PKCE)
     # -------------------------------------------------------------------------
-    def build_google_oauth_url(self, allow_signup: bool = False) -> Tuple[bool, str]:
-        """Generates a PKCE-protected Google OAuth authorization URL via Supabase."""
+    def _state_hmac_key(self) -> bytes:
+        seed = (
+            os.getenv("DOSEWEAVE_STATE_SECRET", "").strip()
+            or os.getenv("SUPABASE_PUBLISHABLE_KEY", "").strip()
+            or os.getenv("SUPABASE_ANON_KEY", "").strip()
+            or os.getenv("DOSEWEAVE_INITIAL_ADMIN_PASSWORD", "").strip()
+            or "doseweave-local-pkce-key-2026"
+        )
+        return hashlib.sha256(seed.encode("utf-8")).digest()
+
+    def _sign_oauth_state(self, nonce: str, flow: str) -> str:
+        sig = hmac.new(self._state_hmac_key(), f"{nonce}:{flow}".encode("utf-8"), hashlib.sha256).hexdigest()[:24]
+        return f"{nonce}.{sig}"
+
+    def _verify_signed_oauth_state(self, state: str, flow: str) -> bool:
+        if "." not in state:
+            return True  # Legacy/unit-test plain state verified via SQLite lookup
+        parts = state.split(".", 1)
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            return False
+        expected = hmac.new(self._state_hmac_key(), f"{parts[0]}:{flow}".encode("utf-8"), hashlib.sha256).hexdigest()[:24]
+        return hmac.compare_digest(parts[1], expected)
+
+    def build_google_oauth_url(
+        self,
+        allow_signup: bool = False,
+        browser_token: str = "",
+        fallback_browser_token: str = "",
+    ) -> Tuple[bool, str]:
+        """Generates a browser-bound, signed, PKCE-protected Google OAuth authorization URL via Supabase."""
         url, key, redirect_base, _ = self._config()
         if not url or not key:
             return False, "Supabase authentication is not configured. Set SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY in your environment variables (or .env locally)."
 
-        state = secrets.token_urlsafe(24)
+        flow = "google_signup" if allow_signup else "google_login"
+        nonce = secrets.token_urlsafe(24)
+        state = self._sign_oauth_state(nonce, flow)
         code_verifier = secrets.token_urlsafe(48)
         digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
         code_challenge = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
 
-        flow = "google_signup" if allow_signup else "google_login"
-        store_pkce_state(state=state, code_verifier=code_verifier, flow=flow)
+        store_pkce_state(
+            state=state,
+            code_verifier=code_verifier,
+            flow=flow,
+            browser_token=browser_token,
+            fallback_browser_token=fallback_browser_token,
+        )
         redirect_to = f"{redirect_base}/?oauth_state={urllib.parse.quote(state, safe='')}"
         params = urllib.parse.urlencode({
             "provider": "google",
@@ -124,7 +161,12 @@ class SupabaseAuthService:
         })
         return True, f"{url}/auth/v1/authorize?{params}"
 
-    def exchange_pkce_code(self, auth_code: str, oauth_state: str = "") -> Dict[str, Any]:
+    def exchange_pkce_code(
+        self,
+        auth_code: str,
+        oauth_state: str = "",
+        browser_token: str = "",
+    ) -> Dict[str, Any]:
         """Exchanges a Supabase PKCE auth code for session tokens and user info."""
         url, key, _, _ = self._config()
         if not url or not key:
@@ -132,10 +174,22 @@ class SupabaseAuthService:
         if not auth_code:
             return {"ok": False, "error": "Missing authorization code."}
 
-        consumed = consume_pkce_state(oauth_state) if oauth_state else None
-        if not consumed:
+        if oauth_state:
+            consumed = consume_pkce_state(oauth_state, max_age_seconds=1800, browser_token=browser_token)
+            if not consumed:
+                return {"ok": False, "error": "Invalid or expired OAuth state. Please try signing in again."}
+            code_verifier, flow = consumed
+            if not self._verify_signed_oauth_state(oauth_state, flow):
+                return {"ok": False, "error": "Invalid or tampered OAuth state. Please try signing in again."}
+        elif browser_token:
+            fb = consume_latest_pkce_state_for_browser(browser_token=browser_token, max_age_seconds=1800)
+            if not fb:
+                return {"ok": False, "error": "Invalid or expired OAuth state. Please try signing in again."}
+            fb_state, code_verifier, flow = fb
+            if not self._verify_signed_oauth_state(fb_state, flow):
+                return {"ok": False, "error": "Invalid or tampered OAuth state. Please try signing in again."}
+        else:
             return {"ok": False, "error": "Invalid or expired OAuth state. Please try signing in again."}
-        code_verifier, flow = consumed
 
         try:
             resp = requests.post(
@@ -177,9 +231,15 @@ class SupabaseAuthService:
         except requests.RequestException:
             return None
 
-    def complete_google_oauth_login(self, auth_code: str, oauth_state: str = "", client_ip: Optional[str] = None) -> Dict[str, Any]:
+    def complete_google_oauth_login(
+        self,
+        auth_code: str,
+        oauth_state: str = "",
+        client_ip: Optional[str] = None,
+        browser_token: str = "",
+    ) -> Dict[str, Any]:
         """Completes PKCE exchange and safely links/creates the regular SQLite patient user."""
-        ex = self.exchange_pkce_code(auth_code, oauth_state=oauth_state)
+        ex = self.exchange_pkce_code(auth_code, oauth_state=oauth_state, browser_token=browser_token)
         if not ex.get("ok"):
             return ex
 

@@ -46,20 +46,6 @@ from services.reminder_service import reminder_service
 def ensure_core_services_ready():
     init_db()
     reminder_service.start_background_worker()
-    try:
-        import logging
-        from services.runtime_diagnostics import get_runtime_diagnostics
-        diag = get_runtime_diagnostics(verify_checksums=False)
-        ok_cnt = sum(1 for a in diag["artifacts"].values() if a.get("ok"))
-        tot_cnt = len(diag["artifacts"])
-        logging.getLogger("doseweave").info(
-            "Startup diagnostics: artifacts=%s/%s clinical_db=%s risk_model=%s onnx=%s sched_parquet=%s supabase=%s gemini=%s",
-            ok_cnt, tot_cnt, diag["clinical_db"].get("available"),
-            diag["risk_model_ok"], diag["onnx_inference_ok"], diag["scheduling_parquet_ok"],
-            diag["env_readiness"].get("supabase_configured"), diag["env_readiness"].get("gemini_configured"),
-        )
-    except Exception:
-        pass
     return True
 
 ensure_core_services_ready()
@@ -98,6 +84,8 @@ _render_notifications   = _lazy_import("pages.notifications",   "render_notifica
 _render_admin_dashboard = _lazy_import("pages.admin_dashboard", "render_admin_dashboard")
 
 def main():
+    import secrets as _secrets
+
     # Session state initialization
     if "user" not in st.session_state:
         st.session_state.user = None
@@ -105,24 +93,51 @@ def main():
     if "current_page" not in st.session_state:
         st.session_state.current_page = "home"
 
+    # Read browser-binding cookie for OAuth state protection
+    try:
+        _cookie_bid = str(st.context.cookies.get("dw_oauth_bid") or "").strip()
+    except Exception:
+        _cookie_bid = ""
+
+    # Warn locally if opened on 127.0.0.1 while configured OAuth redirect uses localhost
+    if not os.getenv("RENDER_EXTERNAL_URL", "").strip():
+        try:
+            _cur_url = str(getattr(st.context, "url", "") or "")
+            if _cur_url.startswith("http://127.0.0.1:"):
+                _redir_cfg = (os.getenv("SUPABASE_REDIRECT_URL") or os.getenv("APP_BASE_URL") or "http://localhost:8501").strip()
+                if "localhost" in _redir_cfg:
+                    st.warning(f"Local OAuth requires matching origin: please open {_redir_cfg} instead of 127.0.0.1 so browser session cookies match the callback URL.")
+        except Exception:
+            pass
+
     # Forward Supabase URL hash fragments (#access_token=...&type=recovery or #error=...)
-    # to query params on any landing route so password recovery links always work.
+    # to query params on any landing route so password recovery links always work,
+    # and ensure the initiating browser holds a SameSite=Lax OAuth binding cookie.
+    _pending_bid = st.session_state.setdefault("_dw_oauth_bid_pending", _secrets.token_urlsafe(24))
+    _set_cookie_js = ""
+    if not _cookie_bid:
+        _safe_bid = _pending_bid.replace("'", "").replace('"', "").replace(";", "")
+        _set_cookie_js = (
+            f"try {{ (window.top || window).document.cookie = 'dw_oauth_bid={_safe_bid}; path=/; SameSite=Lax; max-age=86400'; }} catch (e) {{}}"
+        )
+
     components.html(
-        """
+        f"""
         <script>
-        (function() {
-            try {
+        (function() {{
+            {_set_cookie_js}
+            try {{
                 var win = window.top || window.parent || window;
                 var h = win.location.hash || "";
-                if (h && (h.indexOf("access_token=") !== -1 || h.indexOf("error=") !== -1 || h.indexOf("type=recovery") !== -1 || h.indexOf("token_hash=") !== -1)) {
+                if (h && (h.indexOf("access_token=") !== -1 || h.indexOf("error=") !== -1 || h.indexOf("type=recovery") !== -1 || h.indexOf("token_hash=") !== -1)) {{
                     var params = new URLSearchParams(h.substring(1));
                     var qs = new URLSearchParams(win.location.search);
-                    params.forEach(function(v, k) { qs.set(k, v); });
+                    params.forEach(function(v, k) {{ qs.set(k, v); }});
                     var target = win.location.pathname + "?" + qs.toString();
                     win.location.replace(target);
-                }
-            } catch (e) {}
-        })();
+                }}
+            }} catch (e) {{}}
+        }})();
         </script>
         """,
         height=0,
@@ -150,14 +165,25 @@ def main():
         st.query_params.clear()
         st.rerun()
     elif "code" in query_params and "oauth_state" in query_params:
+        cb_code = str(query_params["code"])
+        cb_state = str(query_params["oauth_state"])
+        if st.session_state.get("_completed_oauth_state") == cb_state and st.session_state.get("user"):
+            st.query_params.clear()
+            st.session_state.current_page = "process"
+            st.rerun()
+
         from services.supabase_auth_service import supabase_auth_service
         res = supabase_auth_service.complete_google_oauth_login(
-            auth_code=str(query_params["code"]),
-            oauth_state=str(query_params["oauth_state"]),
+            auth_code=cb_code,
+            oauth_state=cb_state,
+            browser_token=_cookie_bid,
         )
+        st.session_state.pop("_cached_oauth_google_login", None)
+        st.session_state.pop("_cached_oauth_google_signup", None)
         st.query_params.clear()
         if res.get("ok"):
             u = res["user"]
+            st.session_state._completed_oauth_state = cb_state
             st.session_state.user = u
             st.session_state.user_id = u["user_id"]
             st.session_state.supabase_access_token = res.get("access_token", "")
@@ -197,14 +223,35 @@ def main():
         st.session_state.current_page = "login"
         st.rerun()
     elif "code" in query_params and "oauth_state" not in query_params:
-        st.query_params.clear()
-        st.session_state.pop("recovery_access_token", None)
-        st.session_state.auth_callback_error = (
-            "This link used a PKCE authorization code without an active session verifier. "
-            "Please request a fresh password reset link (and ensure your Supabase Reset Password email template uses token_hash)."
+        cb_code = str(query_params["code"])
+        if st.session_state.get("_completed_oauth_code") == cb_code and st.session_state.get("user"):
+            st.query_params.clear()
+            st.session_state.current_page = "process"
+            st.rerun()
+
+        from services.supabase_auth_service import supabase_auth_service
+        res = supabase_auth_service.complete_google_oauth_login(
+            auth_code=cb_code,
+            oauth_state="",
+            browser_token=_cookie_bid,
         )
-        st.session_state.auth_tab = "Reset Password"
-        st.session_state.current_page = "login"
+        st.session_state.pop("_cached_oauth_google_login", None)
+        st.session_state.pop("_cached_oauth_google_signup", None)
+        st.query_params.clear()
+        if res.get("ok"):
+            u = res["user"]
+            st.session_state._completed_oauth_code = cb_code
+            st.session_state.user = u
+            st.session_state.user_id = u["user_id"]
+            st.session_state.supabase_access_token = res.get("access_token", "")
+            st.session_state.supabase_refresh_token = res.get("refresh_token", "")
+            st.session_state.current_page = "process"
+            st.session_state.process_step = 1
+        else:
+            st.session_state.auth_callback_error = res.get("error", "Invalid or expired OAuth state. Please try signing in again.")
+            st.session_state.auth_callback_error_code = res.get("error_code", "")
+            st.session_state.auth_tab = "Login"
+            st.session_state.current_page = "login"
         st.rerun()
 
     if "page" in query_params:

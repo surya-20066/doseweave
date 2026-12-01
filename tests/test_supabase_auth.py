@@ -404,6 +404,113 @@ class TestSupabaseAuth(unittest.TestCase):
         self.assertTrue(v_good["ok"])
         self.assertEqual(v_good["supabase_user"]["email"], email)
 
+    def test_11_browser_bound_pkce_state_security(self):
+        import urllib.parse
+        from database.database import get_db_connection
+
+        # 1. Generate browser-bound signed OAuth URL on localhost
+        ok, auth_url = self.svc.build_google_oauth_url(allow_signup=True, browser_token="browser_cookie_A")
+        self.assertTrue(ok)
+        parsed = urllib.parse.urlparse(auth_url)
+        redir = urllib.parse.parse_qs(parsed.query)["redirect_to"][0]
+        self.assertTrue(redir.startswith("http://localhost:8501/?oauth_state="))
+        state = urllib.parse.parse_qs(urllib.parse.urlparse(redir).query)["oauth_state"][0]
+        self.assertIn(".", state)
+
+        # 2. Tampered HMAC signature rejected
+        tampered = state.rsplit(".", 1)[0] + ".tamperedsig00000000000000"
+        self.assertIsNone(consume_pkce_state(tampered, browser_token="browser_cookie_A"))
+
+        # 3. Wrong / missing browser cookie rejected WITHOUT destroying valid state
+        self.assertIsNone(consume_pkce_state(state, browser_token=""))
+        self.assertIsNone(consume_pkce_state(state, browser_token="attacker_browser_B"))
+
+        # 4. Matching browser cookie succeeds (once) and replay is rejected
+        got = consume_pkce_state(state, browser_token="browser_cookie_A")
+        self.assertIsNotNone(got)
+        self.assertEqual(got[1], "google_signup")
+        self.assertIsNone(consume_pkce_state(state, browser_token="browser_cookie_A"))
+
+        # 5. Expired state rejected
+        ok2, auth_url2 = self.svc.build_google_oauth_url(allow_signup=False, browser_token="browser_cookie_A")
+        self.assertTrue(ok2)
+        state2 = urllib.parse.parse_qs(urllib.parse.urlparse(urllib.parse.parse_qs(urllib.parse.urlparse(auth_url2).query)["redirect_to"][0]).query)["oauth_state"][0]
+        conn = get_db_connection()
+        conn.execute("UPDATE oauth_pkce_states SET created_at = ? WHERE state = ?", (time.time() - 3600.0, state2))
+        conn.commit()
+        conn.close()
+        self.assertIsNone(consume_pkce_state(state2, max_age_seconds=1800, browser_token="browser_cookie_A"))
+
+    def test_12_streamlit_apptest_new_session_and_replay(self):
+        import urllib.parse
+        from streamlit.testing.v1 import AppTest
+
+        ts = int(time.time() * 1000)
+        email = f"st_oauth_{ts}@example.com"
+        sub = f"supa-st-{ts}"
+
+        # Session 1 generates OAuth URL (stored in SQLite, survives new Streamlit session)
+        ok, auth_url = self.svc.build_google_oauth_url(allow_signup=True, browser_token="")
+        self.assertTrue(ok)
+        redir = urllib.parse.parse_qs(urllib.parse.urlparse(auth_url).query)["redirect_to"][0]
+        state = urllib.parse.parse_qs(urllib.parse.urlparse(redir).query)["oauth_state"][0]
+
+        # Session 2: brand new AppTest instance receives ?code=...&oauth_state=... callback
+        mock_token_resp = MagicMock(
+            ok=True,
+            status_code=200,
+            content=b"{}",
+            json=lambda: {
+                "access_token": "tok_st_runtime",
+                "refresh_token": "ref_st_runtime",
+                "user": {
+                    "id": sub,
+                    "email": email,
+                    "email_confirmed_at": "2026-12-01T15:00:00Z",
+                    "user_metadata": {"full_name": "Streamlit OAuth User"},
+                },
+            },
+        )
+        at2 = AppTest.from_file("app.py", default_timeout=20)
+        at2.query_params["code"] = "pkce_code_valid"
+        at2.query_params["oauth_state"] = state
+        with patch("services.supabase_auth_service.requests.post", return_value=mock_token_resp):
+            at2.run()
+
+        self.assertIsNotNone(at2.session_state["user"])
+        self.assertEqual(at2.session_state["user"]["email"], email)
+        self.assertEqual(at2.session_state["current_page"], "process")
+        self.assertNotIn("code", at2.query_params)
+        self.assertNotIn("oauth_state", at2.query_params)
+
+        # Idempotent rerun in same session if callback params lingered must NOT error
+        at2.query_params["code"] = "pkce_code_valid"
+        at2.query_params["oauth_state"] = state
+        at2.run()
+        self.assertIsNotNone(at2.session_state["user"])
+        self.assertNotIn("code", at2.query_params)
+
+        # Session 3: brand new AppTest replaying the already-used state is REJECTED
+        at3 = AppTest.from_file("app.py", default_timeout=20)
+        at3.query_params["code"] = "pkce_code_valid"
+        at3.query_params["oauth_state"] = state
+        at3.run()
+        self.assertIsNone(at3.session_state["user"])
+        self.assertEqual(at3.session_state["current_page"], "login")
+        self.assertTrue(any("Invalid or expired OAuth state" in str(e.value) for e in at3.error))
+
+        # Session 4: Google OAuth callback arriving WITHOUT ?oauth_state (stripped by Supabase)
+        # still completes cleanly via initiating browser's fallback cookie binding
+        ok_fb, _ = self.svc.build_google_oauth_url(allow_signup=False, fallback_browser_token="browser_bid_stripped_test")
+        self.assertTrue(ok_fb)
+        with patch("services.supabase_auth_service.requests.post", return_value=mock_token_resp):
+            fb_res = self.svc.complete_google_oauth_login("pkce_code_stripped", oauth_state="", browser_token="browser_bid_stripped_test")
+        self.assertTrue(fb_res["ok"])
+        self.assertEqual(fb_res["user"]["email"], email)
+        # Replaying stripped callback with same browser cookie is rejected
+        fb_replay = self.svc.complete_google_oauth_login("pkce_code_stripped", oauth_state="", browser_token="browser_bid_stripped_test")
+        self.assertFalse(fb_replay["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

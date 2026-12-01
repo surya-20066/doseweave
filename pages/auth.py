@@ -6,12 +6,40 @@ Admin authentication remains strictly separate in the Admin Portal (?page=admin)
 """
 
 import html as _html
+import time as _time
 import streamlit as st
 from services.supabase_auth_service import supabase_auth_service, validate_password_strength
 
 
 def _render_google_oauth_button(label: str = "Continue with Google", allow_signup: bool = False):
-    ok, oauth_url_or_msg = supabase_auth_service.build_google_oauth_url(allow_signup=allow_signup)
+    try:
+        cookie_bid = str(st.context.cookies.get("dw_oauth_bid") or "").strip()
+    except Exception:
+        cookie_bid = ""
+
+    flow = "google_signup" if allow_signup else "google_login"
+    fallback_bid = str(st.session_state.get("_dw_oauth_bid_pending") or "").strip()
+    cache_key = f"_cached_oauth_{flow}"
+    cached = st.session_state.get(cache_key)
+    now_ts = _time.time()
+
+    if (
+        isinstance(cached, dict)
+        and cached.get("ok")
+        and (now_ts - float(cached.get("ts", 0))) < 120.0
+        and cached.get("bid", "") == cookie_bid
+    ):
+        ok, oauth_url_or_msg = True, cached["url"]
+    else:
+        ok, oauth_url_or_msg = supabase_auth_service.build_google_oauth_url(
+            allow_signup=allow_signup,
+            browser_token=cookie_bid,
+            fallback_browser_token=fallback_bid,
+        )
+        if ok:
+            st.session_state[cache_key] = {"ok": True, "url": oauth_url_or_msg, "ts": now_ts, "bid": cookie_bid}
+        else:
+            st.session_state.pop(cache_key, None)
     if ok:
         safe_url = _html.escape(oauth_url_or_msg, quote=True)
         st.markdown(

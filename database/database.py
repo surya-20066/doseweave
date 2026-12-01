@@ -337,6 +337,16 @@ def _run_migrations(conn):
         if col_name not in rn_cols:
             cursor.execute(f"ALTER TABLE reminder_notifications ADD COLUMN {col_name} {col_def}")
 
+    cursor.execute("PRAGMA table_info(oauth_pkce_states)")
+    pkce_cols = [row["name"] for row in cursor.fetchall()]
+    for col_name, col_def in [
+        ("browser_hash", "TEXT DEFAULT ''"),
+        ("fallback_bid_hash", "TEXT DEFAULT ''"),
+        ("used_at", "REAL"),
+    ]:
+        if col_name not in pkce_cols:
+            cursor.execute(f"ALTER TABLE oauth_pkce_states ADD COLUMN {col_name} {col_def}")
+
     # Unique indexes and query performance indexes
     cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_reminder_idempotency ON reminder_notifications(idempotency_key) WHERE idempotency_key IS NOT NULL")
     cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_dedupe ON notifications(user_id, dedupe_key) WHERE dedupe_key IS NOT NULL")
@@ -601,38 +611,119 @@ def change_user_password(user_id: int, current_password: str, new_password: str)
         conn.close()
 
 
-def store_pkce_state(state: str, code_verifier: str, flow: str = "oauth") -> None:
-    """Stores a short-lived one-time PKCE code_verifier keyed by state for OAuth/recovery redirects."""
+def store_pkce_state(
+    state: str,
+    code_verifier: str,
+    flow: str = "oauth",
+    browser_token: str = "",
+    fallback_browser_token: str = "",
+) -> None:
+    """Stores a short-lived, single-use, optionally browser-bound PKCE code_verifier keyed by state."""
     import time
+    browser_hash = hashlib.sha256(browser_token.encode("utf-8")).hexdigest() if browser_token else ""
+    fb_src = browser_token or fallback_browser_token
+    fallback_bid_hash = hashlib.sha256(fb_src.encode("utf-8")).hexdigest() if fb_src else ""
     conn = get_db_connection()
     try:
         cur = conn.cursor()
-        cutoff = time.time() - 900.0
+        cutoff = time.time() - 86400.0
         cur.execute("DELETE FROM oauth_pkce_states WHERE created_at < ?", (cutoff,))
         cur.execute(
-            "INSERT OR REPLACE INTO oauth_pkce_states (state, code_verifier, flow, created_at) VALUES (?, ?, ?, ?)",
-            (state, code_verifier, flow, time.time()),
+            """
+            INSERT OR REPLACE INTO oauth_pkce_states
+                (state, code_verifier, flow, browser_hash, fallback_bid_hash, used_at, created_at)
+            VALUES (?, ?, ?, ?, ?, NULL, ?)
+            """,
+            (state, code_verifier, flow, browser_hash, fallback_bid_hash, time.time()),
         )
         conn.commit()
     finally:
         conn.close()
 
 
-def consume_pkce_state(state: str, max_age_seconds: int = 600) -> Optional[Tuple[str, str]]:
-    """Retrieves and deletes a one-time PKCE (code_verifier, flow) pair if unexpired."""
+def consume_latest_pkce_state_for_browser(
+    browser_token: str,
+    max_age_seconds: int = 1800,
+) -> Optional[Tuple[str, str, str]]:
+    """
+    Fallback when Supabase strips ?oauth_state from redirect_to: retrieves the latest
+    unused, unexpired PKCE state matching the initiating browser's SameSite cookie.
+    Returns (state, code_verifier, flow) or None.
+    """
+    import time
+    if not browser_token:
+        return None
+    target_hash = hashlib.sha256(browser_token.encode("utf-8")).hexdigest()
+    now = time.time()
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT state, code_verifier, flow, created_at
+            FROM oauth_pkce_states
+            WHERE fallback_bid_hash = ? AND used_at IS NULL
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            (target_hash,),
+        )
+        row = cur.fetchone()
+        if not row:
+            return None
+        if (now - float(row["created_at"])) > max_age_seconds:
+            cur.execute("UPDATE oauth_pkce_states SET used_at = ? WHERE state = ? AND used_at IS NULL", (now, row["state"]))
+            conn.commit()
+            return None
+        cur.execute("UPDATE oauth_pkce_states SET used_at = ? WHERE state = ? AND used_at IS NULL", (now, row["state"]))
+        conn.commit()
+        if cur.rowcount != 1:
+            return None
+        return row["state"], row["code_verifier"], row["flow"]
+    finally:
+        conn.close()
+
+
+def consume_pkce_state(
+    state: str,
+    max_age_seconds: int = 1800,
+    browser_token: str = "",
+) -> Optional[Tuple[str, str]]:
+    """
+    Atomically validates and consumes a single-use, time-limited, browser-bound PKCE state.
+    Returns (code_verifier, flow) if valid, or None if missing, expired, replayed, or wrong browser.
+    """
     import time
     if not state:
         return None
     conn = get_db_connection()
     try:
         cur = conn.cursor()
-        cur.execute("SELECT code_verifier, flow, created_at FROM oauth_pkce_states WHERE state = ?", (state,))
+        cur.execute(
+            "SELECT code_verifier, flow, COALESCE(browser_hash, '') AS browser_hash, used_at, created_at FROM oauth_pkce_states WHERE state = ?",
+            (state,),
+        )
         row = cur.fetchone()
-        cur.execute("DELETE FROM oauth_pkce_states WHERE state = ?", (state,))
-        conn.commit()
         if not row:
             return None
-        if (time.time() - float(row["created_at"])) > max_age_seconds:
+        if row["used_at"] is not None:
+            return None
+        now = time.time()
+        if (now - float(row["created_at"])) > max_age_seconds:
+            cur.execute("UPDATE oauth_pkce_states SET used_at = ? WHERE state = ? AND used_at IS NULL", (now, state))
+            conn.commit()
+            return None
+
+        expected_browser_hash = row["browser_hash"] or ""
+        if expected_browser_hash:
+            if not browser_token:
+                return None
+            actual_hash = hashlib.sha256(browser_token.encode("utf-8")).hexdigest()
+            if not hmac.compare_digest(actual_hash, expected_browser_hash):
+                return None
+
+        cur.execute("UPDATE oauth_pkce_states SET used_at = ? WHERE state = ? AND used_at IS NULL", (now, state))
+        conn.commit()
+        if cur.rowcount != 1:
             return None
         return row["code_verifier"], row["flow"]
     finally:
