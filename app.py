@@ -98,13 +98,14 @@ def main():
         <script>
         (function() {
             try {
-                var h = window.top.location.hash || "";
-                if (h && (h.indexOf("access_token=") !== -1 || h.indexOf("error=") !== -1 || h.indexOf("type=recovery") !== -1)) {
+                var win = window.top || window.parent || window;
+                var h = win.location.hash || "";
+                if (h && (h.indexOf("access_token=") !== -1 || h.indexOf("error=") !== -1 || h.indexOf("type=recovery") !== -1 || h.indexOf("token_hash=") !== -1)) {
                     var params = new URLSearchParams(h.substring(1));
-                    var qs = new URLSearchParams(window.top.location.search);
+                    var qs = new URLSearchParams(win.location.search);
                     params.forEach(function(v, k) { qs.set(k, v); });
-                    var target = window.top.location.pathname + "?" + qs.toString();
-                    window.top.location.replace(target);
+                    var target = win.location.pathname + "?" + qs.toString();
+                    win.location.replace(target);
                 }
             } catch (e) {}
         })();
@@ -115,9 +116,22 @@ def main():
 
     # Query param routing support (e.g., ?page=admin) and Supabase OAuth / Recovery callbacks
     query_params = st.query_params
-    if "error_description" in query_params or "error" in query_params:
+    if "error_description" in query_params or "error" in query_params or "error_code" in query_params:
+        err_code_qp = str(query_params.get("error_code") or "").lower()
         err_txt = str(query_params.get("error_description") or query_params.get("error") or "Authentication failed.")
-        st.session_state.auth_callback_error = err_txt
+        is_recovery_err = (
+            err_code_qp in ("otp_expired", "access_denied")
+            or "expired" in err_txt.lower()
+            or "one-time token" in err_txt.lower()
+            or query_params.get("type") == "recovery"
+            or query_params.get("auth_flow") == "recovery"
+        )
+        if is_recovery_err:
+            st.session_state.pop("recovery_access_token", None)
+            st.session_state.auth_callback_error = "This password reset link is invalid, expired, or has already been used. Please request a fresh reset link."
+            st.session_state.auth_tab = "Reset Password"
+        else:
+            st.session_state.auth_callback_error = err_txt
         st.session_state.current_page = "login"
         st.query_params.clear()
         st.rerun()
@@ -141,23 +155,42 @@ def main():
             st.session_state.auth_callback_error_code = res.get("error_code", "")
             st.session_state.current_page = "login"
         st.rerun()
-    elif "token_hash" in query_params and query_params.get("type") == "recovery":
+    elif "token_hash" in query_params and (query_params.get("type") == "recovery" or query_params.get("auth_flow") == "recovery"):
         from services.supabase_auth_service import supabase_auth_service
         v_res = supabase_auth_service.verify_recovery_token_hash(str(query_params["token_hash"]))
         st.query_params.clear()
         if v_res.get("ok"):
             st.session_state.recovery_access_token = v_res["access_token"]
+            st.session_state.recovery_email = (v_res.get("supabase_user") or {}).get("email", "")
             st.session_state.auth_tab = "Reset Password"
         else:
+            st.session_state.pop("recovery_access_token", None)
             st.session_state.auth_callback_error = v_res.get("error", "Invalid or expired password reset link.")
-            st.session_state.auth_tab = "Forgot Password"
+            st.session_state.auth_tab = "Reset Password"
         st.session_state.current_page = "login"
         st.rerun()
     elif "access_token" in query_params and query_params.get("type") == "recovery":
-        st.session_state.recovery_access_token = str(query_params["access_token"])
+        from services.supabase_auth_service import supabase_auth_service
+        v_res = supabase_auth_service.validate_recovery_access_token(str(query_params["access_token"]))
+        st.query_params.clear()
+        if v_res.get("ok"):
+            st.session_state.recovery_access_token = v_res["access_token"]
+            st.session_state.recovery_email = (v_res.get("supabase_user") or {}).get("email", "")
+        else:
+            st.session_state.pop("recovery_access_token", None)
+            st.session_state.auth_callback_error = v_res.get("error", "Invalid or expired password reset link.")
         st.session_state.auth_tab = "Reset Password"
         st.session_state.current_page = "login"
+        st.rerun()
+    elif "code" in query_params and "oauth_state" not in query_params:
         st.query_params.clear()
+        st.session_state.pop("recovery_access_token", None)
+        st.session_state.auth_callback_error = (
+            "This link used a PKCE authorization code without an active session verifier. "
+            "Please request a fresh password reset link (and ensure your Supabase Reset Password email template uses token_hash)."
+        )
+        st.session_state.auth_tab = "Reset Password"
+        st.session_state.current_page = "login"
         st.rerun()
 
     if "page" in query_params:

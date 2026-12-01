@@ -28,6 +28,7 @@ from database.database import (
     link_or_create_supabase_user,
     store_pkce_state,
     sync_local_password_after_recovery,
+    user_has_supabase_id,
     verify_user,
 )
 import logging
@@ -259,18 +260,26 @@ class SupabaseAuthService:
                         "mode": "supabase",
                     }
 
-                # Existing pre-Supabase local user fallback (strictly verified against Argon2id hash)
-                local_user = verify_user(norm_email, password, client_ip=client_ip)
-                if isinstance(local_user, dict) and local_user.get("error"):
-                    return {"ok": False, "error": local_user.get("message")}
-                if local_user:
-                    if local_user.get("role") == "admin":
-                        return {"ok": False, "error": "Use the Admin Portal for administrator login."}
-                    return {"ok": True, "user": local_user, "mode": "local_verified"}
+                err_code = (data.get("error_code") or "").lower()
+                err_msg = (data.get("error_description") or data.get("msg") or data.get("error") or "").lower()
+                if err_code == "email_not_confirmed" or "email not confirmed" in err_msg:
+                    return {
+                        "ok": False,
+                        "error_code": "EMAIL_NOT_CONFIRMED",
+                        "error": "Your email address is not confirmed yet. Please check your Inbox and Spam folder for the confirmation link before logging in.",
+                    }
 
-                err_msg = data.get("error_description") or data.get("msg") or "Invalid email or password. Please check credentials or create an account."
-                if "email not confirmed" in err_msg.lower():
-                    return {"ok": False, "error": "Please confirm your email address from your inbox before logging in."}
+                # Only fall back to local Argon2id verification for legacy pre-Supabase local-only accounts.
+                # For accounts already linked to Supabase, Supabase Auth is authoritative (prevents stale old passwords).
+                if not user_has_supabase_id(norm_email):
+                    local_user = verify_user(norm_email, password, client_ip=client_ip)
+                    if isinstance(local_user, dict) and local_user.get("error"):
+                        return {"ok": False, "error": local_user.get("message")}
+                    if local_user:
+                        if local_user.get("role") == "admin":
+                            return {"ok": False, "error": "Use the Admin Portal for administrator login."}
+                        return {"ok": True, "user": local_user, "mode": "local_verified"}
+
                 return {"ok": False, "error": "Invalid email or password. Please check credentials or create an account."}
 
             except requests.RequestException as exc:
@@ -319,6 +328,12 @@ class SupabaseAuthService:
                     su = data.get("user") or data
                     sub = su.get("id", "")
                     session_tok = data.get("access_token", "")
+                    identities = su.get("identities")
+                    if isinstance(identities, list) and len(identities) == 0 and not session_tok:
+                        return {
+                            "ok": False,
+                            "error": "An account with this email already exists. Please log in with your password, use Forgot Password, or Continue with Google.",
+                        }
                     if sub and session_tok:
                         local_user = link_or_create_supabase_user(
                             supabase_user_id=sub,
@@ -327,6 +342,7 @@ class SupabaseAuthService:
                             email_verified=bool(su.get("email_confirmed_at")),
                             auth_provider="email",
                             client_ip=client_ip,
+                            record_login=True,
                         )
                         if local_user.get("error"):
                             return {"ok": False, "error": local_user.get("message")}
@@ -346,14 +362,24 @@ class SupabaseAuthService:
                             email_verified=False,
                             auth_provider="email",
                             client_ip=client_ip,
+                            record_login=False,
                         )
                     return {
                         "ok": True,
                         "confirmation_required": True,
-                        "message": "Account created! Please check your email inbox to confirm your address before logging in.",
+                        "message": (
+                            "Account registered. Supabase requires email confirmation before logging in—please check your Inbox and Spam folder. "
+                            "(Note: Supabase's built-in email service is rate-limited to ~2 emails/hour and delivery is not guaranteed.)"
+                        ),
                     }
 
+                err_code = (data.get("error_code") or "").lower()
                 err = data.get("msg") or data.get("error_description") or "Registration failed."
+                if resp.status_code == 429 or "rate_limit" in err_code or "rate limit" in err.lower():
+                    return {
+                        "ok": False,
+                        "error": "Supabase email rate limit reached (~2 emails/hour on the built-in email service). Please wait and try again later, or sign up with Google.",
+                    }
                 return {"ok": False, "error": err}
             except requests.RequestException as exc:
                 logger.warning(f"Supabase unreachable during signup; demo_fallback={demo_fallback}: {exc}")
@@ -398,7 +424,7 @@ class SupabaseAuthService:
             conn.close()
 
         try:
-            redirect_to = f"{redirect_base}/?auth_flow=recovery"
+            redirect_to = f"{redirect_base}/"
             resp = requests.post(
                 f"{url}/auth/v1/recover",
                 headers=self._headers(),
@@ -407,12 +433,31 @@ class SupabaseAuthService:
                 timeout=15,
             )
             if resp.ok:
-                return True, f"If an account exists for {norm_email}, a secure password reset link has been sent."
+                return True, (
+                    f"Recovery request accepted by Supabase for {norm_email}. "
+                    "Supabase's built-in email service is subject to a ~2 emails/hour project-wide limit and spam filtering, so delivery is not guaranteed. "
+                    "Please check your Inbox and Spam folder."
+                )
             data = resp.json() if resp.content else {}
-            return False, data.get("msg") or data.get("error_description") or "Could not send password reset email."
+            err_code = (data.get("error_code") or "").lower()
+            err_msg = data.get("msg") or data.get("error_description") or "Could not submit password reset request."
+            if resp.status_code == 429 or "rate_limit" in err_code or "rate limit" in err_msg.lower():
+                return False, "Supabase built-in email rate limit exceeded (typically 2 emails/hour). Please wait before requesting another reset link."
+            return False, err_msg
         except requests.RequestException as exc:
             logger.warning(f"Supabase password reset request failed: {exc}")
             return False, "Unable to reach Supabase to send reset email. Please check your internet connection."
+
+    def validate_recovery_access_token(self, access_token: str) -> Dict[str, Any]:
+        """Verifies a recovery access_token with Supabase /auth/v1/user before establishing a recovery session."""
+        if not access_token:
+            return {"ok": False, "error": "Missing recovery access token."}
+        supa_user = self.get_user_from_access_token(access_token)
+        if not supa_user or not supa_user.get("id"):
+            return {"ok": False, "error": "This password reset link is invalid, expired, or has already been used."}
+        if _is_admin_email(supa_user.get("email", "")):
+            return {"ok": False, "error": "Administrator passwords cannot be reset through the patient portal."}
+        return {"ok": True, "access_token": access_token, "supabase_user": supa_user}
 
     def verify_recovery_token_hash(self, token_hash: str) -> Dict[str, Any]:
         """Verifies a Supabase recovery token_hash and returns an access_token for password update."""
@@ -428,7 +473,11 @@ class SupabaseAuthService:
             )
             data = resp.json() if resp.content else {}
             if not resp.ok or not data.get("access_token"):
-                msg = data.get("error_description") or data.get("msg") or "This password reset link is invalid or has expired."
+                raw_msg = data.get("error_description") or data.get("msg") or data.get("error") or ""
+                if resp.status_code == 403 or "one-time token" in raw_msg.lower() or "expired" in raw_msg.lower():
+                    msg = "This password reset link is invalid, expired, or has already been used (one-time token consumed). Please request a new reset link."
+                else:
+                    msg = raw_msg or "This password reset link is invalid or has expired."
                 return {"ok": False, "error": msg}
             return {
                 "ok": True,

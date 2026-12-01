@@ -638,6 +638,21 @@ def consume_pkce_state(state: str, max_age_seconds: int = 600) -> Optional[Tuple
         conn.close()
 
 
+def user_has_supabase_id(email: str) -> bool:
+    """Returns True if the local user record is already bound to a Supabase user ID."""
+    norm_email = (email or "").strip().lower()
+    if not norm_email:
+        return False
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT supabase_user_id FROM users WHERE LOWER(email) = LOWER(?)", (norm_email,))
+        row = cur.fetchone()
+        return bool(row and row["supabase_user_id"])
+    finally:
+        conn.close()
+
+
 def link_or_create_supabase_user(
     supabase_user_id: str,
     email: str,
@@ -646,6 +661,7 @@ def link_or_create_supabase_user(
     auth_provider: str = "google",
     client_ip: Optional[str] = None,
     allow_create: bool = True,
+    record_login: bool = True,
 ) -> Dict[str, Any]:
     """
     Safely resolves a Supabase-authenticated regular user to a local SQLite user record.
@@ -676,18 +692,21 @@ def link_or_create_supabase_user(
             cur.execute(
                 """
                 UPDATE users
-                SET last_login = CURRENT_TIMESTAMP,
+                SET last_login = CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE last_login END,
                     failed_login_attempts = 0,
                     email_verified = CASE WHEN ? THEN 1 ELSE email_verified END,
                     auth_provider = COALESCE(NULLIF(auth_provider, ''), ?)
                 WHERE user_id = ?
                 """,
-                (1 if email_verified else 0, auth_provider, user["user_id"]),
+                (1 if record_login else 0, 1 if email_verified else 0, auth_provider, user["user_id"]),
             )
             conn.commit()
-            user.pop("password_hash", None)
-            log_audit_event(user["user_id"], "AUTH_SUCCESS", "users", user["user_id"], f"Supabase ({auth_provider}) login for {user['email']}", client_ip, severity="INFO")
-            return user
+            cur.execute("SELECT * FROM users WHERE user_id = ?", (user["user_id"],))
+            refreshed = dict(cur.fetchone())
+            refreshed.pop("password_hash", None)
+            if record_login:
+                log_audit_event(refreshed["user_id"], "AUTH_SUCCESS", "users", refreshed["user_id"], f"Supabase ({auth_provider}) login for {refreshed['email']}", client_ip, severity="INFO")
+            return refreshed
 
         # 2. Safe email-based linking (only when email is verified and not already bound to another Supabase ID)
         cur.execute("SELECT * FROM users WHERE LOWER(email) = LOWER(?)", (norm_email,))
@@ -736,7 +755,7 @@ def link_or_create_supabase_user(
         cur.execute(
             """
             INSERT INTO users (full_name, email, password_hash, role, status, is_verified, password_algo, email_verified, supabase_user_id, auth_provider, last_login)
-            VALUES (?, ?, ?, 'patient', 'active', 1, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            VALUES (?, ?, ?, 'patient', 'active', 1, ?, ?, ?, ?, CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE NULL END)
             """,
             (
                 clean_name,
@@ -746,6 +765,7 @@ def link_or_create_supabase_user(
                 1 if email_verified else 0,
                 sub,
                 auth_provider,
+                1 if record_login else 0,
             ),
         )
         new_uid = cur.lastrowid

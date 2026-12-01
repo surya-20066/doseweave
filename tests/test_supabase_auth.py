@@ -228,6 +228,182 @@ class TestSupabaseAuth(unittest.TestCase):
             self.assertIn("doseweave.onrender.com", url_r2)
             self.assertNotIn("localhost", url_r2)
 
+    def test_08_email_signup_login_and_old_password_rejected(self):
+        ts = int(time.time() * 1000)
+        email = f"email_flow_{ts}@example.com"
+        sub = f"supa-email-{ts}"
+
+        # Duplicate obfuscated identities=[] response rejected
+        dup_resp = MagicMock(
+            ok=True,
+            status_code=200,
+            content=b"{}",
+            json=lambda: {"id": sub, "email": email, "identities": []},
+        )
+        with patch("services.supabase_auth_service.requests.post", return_value=dup_resp):
+            r_dup = self.svc.sign_up_regular_user("Test User", email, "Pass1234")
+        self.assertFalse(r_dup["ok"])
+        self.assertIn("already exists", r_dup["error"])
+
+        # Immediate session signup -> login works, then password reset rejects old password
+        signup_resp = MagicMock(
+            ok=True,
+            status_code=200,
+            content=b"{}",
+            json=lambda: {
+                "access_token": "tok_init",
+                "refresh_token": "ref_init",
+                "user": {
+                    "id": sub,
+                    "email": email,
+                    "email_confirmed_at": "2026-12-01T10:00:00Z",
+                    "identities": [{"id": "id1"}],
+                    "user_metadata": {"full_name": "Email Flow User"},
+                },
+            },
+        )
+        with patch("services.supabase_auth_service.requests.post", return_value=signup_resp):
+            r_up = self.svc.sign_up_regular_user("Email Flow User", email, "OldPass123")
+        self.assertTrue(r_up["ok"])
+        uid = r_up["user"]["user_id"]
+
+        # Reset password via PUT /auth/v1/user
+        put_resp = MagicMock(ok=True, status_code=200, content=b"{}", json=lambda: {"id": sub, "email": email})
+        with patch("services.supabase_auth_service.requests.put", return_value=put_resp):
+            ok_reset, _ = self.svc.complete_password_reset("tok_init", "NewPass456", "NewPass456")
+        self.assertTrue(ok_reset)
+
+        # Old password rejected by Supabase AND must NOT fall back to local verify_user
+        bad_login = MagicMock(
+            ok=False,
+            status_code=400,
+            content=b"{}",
+            json=lambda: {"error_code": "invalid_credentials", "msg": "Invalid login credentials"},
+        )
+        with patch("services.supabase_auth_service.requests.post", return_value=bad_login):
+            r_old = self.svc.sign_in_regular_user(email, "OldPass123")
+        self.assertFalse(r_old["ok"])
+
+        # New password succeeds and resolves to same user_id
+        good_login = MagicMock(
+            ok=True,
+            status_code=200,
+            content=b"{}",
+            json=lambda: {
+                "access_token": "tok_new_pw",
+                "refresh_token": "ref_new_pw",
+                "user": {"id": sub, "email": email, "email_confirmed_at": "2026-12-01T10:00:00Z"},
+            },
+        )
+        with patch("services.supabase_auth_service.requests.post", return_value=good_login):
+            r_new = self.svc.sign_in_regular_user(email, "NewPass456")
+        self.assertTrue(r_new["ok"])
+        self.assertEqual(r_new["user"]["user_id"], uid)
+
+    def test_09_google_user_sets_password_and_logs_in_both_methods(self):
+        from database.database import store_pkce_state
+
+        ts = int(time.time() * 1000)
+        email = f"g_both_{ts}@example.com"
+        sub = f"supa-gboth-{ts}"
+
+        store_pkce_state("st_gboth", "ver_gboth", flow="google_signup")
+        g_resp = MagicMock(
+            ok=True,
+            status_code=200,
+            content=b"{}",
+            json=lambda: {
+                "access_token": "tok_g",
+                "refresh_token": "ref_g",
+                "user": {
+                    "id": sub,
+                    "email": email,
+                    "email_confirmed_at": "2026-12-01T10:00:00Z",
+                    "user_metadata": {"full_name": "Google Both"},
+                },
+            },
+        )
+        with patch("services.supabase_auth_service.requests.post", return_value=g_resp):
+            res_g = self.svc.complete_google_oauth_login("code_g", oauth_state="st_gboth")
+        self.assertTrue(res_g["ok"])
+        uid = res_g["user"]["user_id"]
+
+        # Google user sets a DoseWeave password
+        put_resp = MagicMock(ok=True, status_code=200, content=b"{}", json=lambda: {"id": sub, "email": email})
+        with patch("services.supabase_auth_service.requests.put", return_value=put_resp):
+            ok_pw, _ = self.svc.complete_password_reset("tok_g", "HybridPass1", "HybridPass1")
+        self.assertTrue(ok_pw)
+
+        # Log in with Email + Password -> same user_id, no duplicate
+        e_resp = MagicMock(
+            ok=True,
+            status_code=200,
+            content=b"{}",
+            json=lambda: {
+                "access_token": "tok_e",
+                "refresh_token": "ref_e",
+                "user": {"id": sub, "email": email, "email_confirmed_at": "2026-12-01T10:00:00Z"},
+            },
+        )
+        with patch("services.supabase_auth_service.requests.post", return_value=e_resp):
+            res_e = self.svc.sign_in_regular_user(email, "HybridPass1")
+        self.assertTrue(res_e["ok"])
+        self.assertEqual(res_e["user"]["user_id"], uid)
+
+        # Log in with Google again -> same user_id
+        store_pkce_state("st_gboth2", "ver_gboth2", flow="google_login")
+        with patch("services.supabase_auth_service.requests.post", return_value=g_resp):
+            res_g2 = self.svc.complete_google_oauth_login("code_g2", oauth_state="st_gboth2")
+        self.assertTrue(res_g2["ok"])
+        self.assertEqual(res_g2["user"]["user_id"], uid)
+
+    def test_10_recovery_rate_limit_403_and_token_validation(self):
+        ts = int(time.time() * 1000)
+        email = f"rec_lim_{ts}@example.com"
+
+        # Rate limit (429) handled explicitly
+        rate_resp = MagicMock(
+            ok=False,
+            status_code=429,
+            content=b"{}",
+            json=lambda: {"error_code": "over_email_send_rate_limit", "msg": "Email rate limit exceeded"},
+        )
+        with patch("services.supabase_auth_service.requests.post", return_value=rate_resp):
+            ok_rl, msg_rl = self.svc.request_password_reset(email)
+        self.assertFalse(ok_rl)
+        self.assertIn("rate limit", msg_rl.lower())
+
+        # HTTP 200 does not falsely claim guaranteed delivery
+        ok_resp = MagicMock(ok=True, status_code=200, content=b"{}", json=lambda: {})
+        with patch("services.supabase_auth_service.requests.post", return_value=ok_resp):
+            ok_200, msg_200 = self.svc.request_password_reset(email)
+        self.assertTrue(ok_200)
+        self.assertIn("not guaranteed", msg_200.lower())
+
+        # HTTP 403 one-time token not found handled clearly
+        err_403 = MagicMock(
+            ok=False,
+            status_code=403,
+            content=b"{}",
+            json=lambda: {"msg": "One-time token not found"},
+        )
+        with patch("services.supabase_auth_service.requests.post", return_value=err_403):
+            v_403 = self.svc.verify_recovery_token_hash("consumed_hash")
+        self.assertFalse(v_403["ok"])
+        self.assertIn("one-time token", v_403["error"].lower())
+
+        # Implicit recovery access_token validated via /auth/v1/user
+        bad_user = MagicMock(ok=False, status_code=401, content=b"{}", json=lambda: {})
+        with patch("services.supabase_auth_service.requests.get", return_value=bad_user):
+            v_bad = self.svc.validate_recovery_access_token("expired_tok")
+        self.assertFalse(v_bad["ok"])
+
+        good_user = MagicMock(ok=True, status_code=200, content=b"{}", json=lambda: {"id": "sub_1", "email": email})
+        with patch("services.supabase_auth_service.requests.get", return_value=good_user):
+            v_good = self.svc.validate_recovery_access_token("valid_tok")
+        self.assertTrue(v_good["ok"])
+        self.assertEqual(v_good["supabase_user"]["email"], email)
+
 
 if __name__ == "__main__":
     unittest.main()

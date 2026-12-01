@@ -622,6 +622,38 @@ def render_user_profile():
         else:
             st.error("Failed to save notification settings.")
 
+    # Account Security & Password Setup (allows Google-registered users to establish a password)
+    if user and user.get("role") != "admin":
+        with st.expander("🔐 Account Security & DoseWeave Password", expanded=False):
+            from services.supabase_auth_service import supabase_auth_service
+            auth_prov = user.get("auth_provider") or "local"
+            st.caption(
+                f"Signed-in provider: **{auth_prov.upper()}**. "
+                "You can establish or update your DoseWeave password here so you can sign in with either Google or Email + Password without creating a duplicate account."
+            )
+            supa_tok = st.session_state.get("supabase_access_token", "")
+            if supa_tok:
+                show_prof_pw = st.checkbox("Show passwords", key="prof_show_pw")
+                pw_type_prof = "default" if show_prof_pw else "password"
+                with st.form("profile_set_password_form"):
+                    p_new = st.text_input("New Password", type=pw_type_prof, placeholder="Min 8 chars, include letter & number")
+                    p_conf = st.text_input("Confirm Password", type=pw_type_prof, placeholder="Repeat new password")
+                    p_sub = st.form_submit_button("Save DoseWeave Password", type="primary", use_container_width=True)
+                if p_sub:
+                    ok_p, msg_p = supabase_auth_service.complete_password_reset(supa_tok, p_new, p_conf)
+                    if ok_p:
+                        st.success(msg_p)
+                    else:
+                        st.error(msg_p)
+            else:
+                st.info("Your current session does not hold an active Supabase token (e.g., local login). Use the button below to request a password setup/reset link via Supabase.")
+                if st.button("Send Password Setup / Reset Link", key="btn_prof_send_pw_link", use_container_width=True):
+                    ok_rp, msg_rp = supabase_auth_service.request_password_reset(registered_email)
+                    if ok_rp:
+                        st.success(msg_rp)
+                    else:
+                        st.error(msg_rp)
+
     # Email Verification & Test Delivery
     with st.expander("📧 Email Verification & Test Delivery", expanded=False):
         smtp_ok, smtp_msg = email_service.is_configured()

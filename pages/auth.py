@@ -7,31 +7,7 @@ Admin authentication remains strictly separate in the Admin Portal (?page=admin)
 
 import html as _html
 import streamlit as st
-import streamlit.components.v1 as components
 from services.supabase_auth_service import supabase_auth_service, validate_password_strength
-
-
-def _render_hash_fragment_bridge():
-    """Forwards Supabase implicit hash params (#access_token=...&type=recovery) to query params."""
-    components.html(
-        """
-        <script>
-        (function() {
-            try {
-                var h = window.top.location.hash || "";
-                if (h && (h.indexOf("access_token=") !== -1 || h.indexOf("error=") !== -1)) {
-                    var params = new URLSearchParams(h.substring(1));
-                    var qs = new URLSearchParams(window.top.location.search);
-                    params.forEach(function(v, k) { qs.set(k, v); });
-                    var target = window.top.location.pathname + "?" + qs.toString();
-                    window.top.location.replace(target);
-                }
-            } catch (e) {}
-        })();
-        </script>
-        """,
-        height=0,
-    )
 
 
 def _render_google_oauth_button(label: str = "Continue with Google", allow_signup: bool = False):
@@ -63,7 +39,6 @@ def _render_google_oauth_button(label: str = "Continue with Google", allow_signu
 
 
 def render_auth_page():
-    _render_hash_fragment_bridge()
     st.markdown("<div style='margin-top: 1.5rem;'></div>", unsafe_allow_html=True)
 
     auth_col1, auth_col2, auth_col3 = st.columns([1.2, 1.6, 1.2])
@@ -83,6 +58,9 @@ def render_auth_page():
                     </div>
                 </div>
             """, unsafe_allow_html=True)
+
+            if st.session_state.get("auth_success_message"):
+                st.success(st.session_state.pop("auth_success_message"))
 
             if st.session_state.get("auth_callback_error"):
                 err_code = st.session_state.pop("auth_callback_error_code", "")
@@ -252,35 +230,42 @@ def render_auth_page():
             else:
                 st.markdown("""
                     <div style="margin-bottom: 0.85rem;">
-                        <div style="font-size: 1.12rem; font-weight: 800; color: #0F172A;">Set a new password</div>
+                        <div style="font-size: 1.2rem; font-weight: 800; color: #0F172A;">Reset Your Password</div>
                         <div style="font-size: 0.84rem; color: #64748B;">Choose a strong password (at least 8 characters, including a letter and a number).</div>
                     </div>
                 """, unsafe_allow_html=True)
 
                 rec_tok = st.session_state.get("recovery_access_token", "")
+                rec_email = st.session_state.get("recovery_email", "")
                 if not rec_tok:
-                    st.error("Your password reset link is missing, invalid, or expired. Please request a new link.")
+                    st.error("Your password reset link is missing, invalid, expired, or already used. Please request a fresh link.")
                     if st.button("Request New Reset Link", key="rp_req_new", use_container_width=True, type="primary"):
                         st.session_state.auth_tab = "Forgot Password"
                         st.rerun()
                 else:
+                    if rec_email:
+                        st.caption(f"Verified recovery session for **{rec_email}**")
+                    show_pw = st.checkbox("Show passwords", key="rp_show_passwords")
+                    pw_type = "default" if show_pw else "password"
                     with st.form("reset_password_form"):
-                        new_pw = st.text_input("New Password", type="password", placeholder="Min 8 chars, letter & number")
-                        conf_pw = st.text_input("Confirm New Password", type="password", placeholder="Repeat new password")
-                        upd_pw = st.form_submit_button("UPDATE PASSWORD", use_container_width=True, type="primary")
+                        new_pw = st.text_input("New Password", type=pw_type, placeholder="Min 8 chars, include letter & number")
+                        conf_pw = st.text_input("Confirm Password", type=pw_type, placeholder="Repeat new password")
+                        upd_pw = st.form_submit_button("Reset Password", use_container_width=True, type="primary")
 
                     if upd_pw:
                         ok_u, msg_u = supabase_auth_service.complete_password_reset(rec_tok, new_pw, conf_pw)
                         if ok_u:
                             st.session_state.pop("recovery_access_token", None)
+                            st.session_state.pop("recovery_email", None)
+                            st.session_state.auth_success_message = msg_u
                             st.session_state.auth_tab = "Login"
-                            st.success(msg_u)
                             st.rerun()
                         else:
                             st.error(msg_u)
 
-                if st.button("← Back to Log In", key="rp_back_login", use_container_width=True):
+                if st.button("← Back to Login", key="rp_back_login", use_container_width=True):
                     st.session_state.pop("recovery_access_token", None)
+                    st.session_state.pop("recovery_email", None)
                     st.session_state.auth_tab = "Login"
                     st.rerun()
 
