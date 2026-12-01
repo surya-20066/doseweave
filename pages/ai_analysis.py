@@ -176,7 +176,7 @@ STRICT MEDICAL SAFETY RULES:
                             res = gemini_service.analyze_prescription(image)
                             st.session_state.image_analysis_result = res
                         else:
-                            st.session_state.image_analysis_result = "Google Gemini API key not detected. To enable multimodal prescription OCR, configure GOOGLE_API_KEY in your .env file."
+                            st.session_state.image_analysis_result = "Google Gemini API key not detected. To enable multimodal prescription OCR, configure GOOGLE_API_KEY or GEMINI_API_KEY in your environment."
 
         with img_col2:
             st.markdown("##### Image Analysis Output")

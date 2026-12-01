@@ -108,6 +108,73 @@ def _download_release_asset(repo: str, tag: str, asset_name: str, dest_path: str
                     out_f.write(chunk)
 
 
+def _is_lfs_pointer_or_invalid(full_path: str, expected_size: int) -> bool:
+    if not os.path.exists(full_path):
+        return True
+    actual_size = os.path.getsize(full_path)
+    if actual_size != expected_size:
+        return True
+    if actual_size < 1024:
+        try:
+            with open(full_path, "rb") as f:
+                head = f.read(64)
+            if head.startswith(b"version https://git-lfs.github.com/spec/v1"):
+                return True
+        except Exception:
+            return True
+    return False
+
+
+def _restore_git_lfs_artifacts(manifest: dict) -> None:
+    import requests
+
+    repo = manifest["repo"]
+    lfs_items = [
+        (rel_path, meta)
+        for rel_path, meta in manifest.get("artifacts", {}).items()
+        if meta.get("storage") == "git_lfs"
+    ]
+    missing_or_pointers = [
+        (rel_path, meta)
+        for rel_path, meta in lfs_items
+        if _is_lfs_pointer_or_invalid(os.path.join(ROOT_DIR, rel_path.replace("/", os.sep)), int(meta["bytes"]))
+    ]
+    if not missing_or_pointers:
+        return
+
+    # 1. Try git lfs pull if git-lfs is installed
+    try:
+        subprocess.run(["git", "lfs", "pull"], cwd=ROOT_DIR, check=False, timeout=120)
+    except Exception:
+        pass
+
+    # 2. Fallback: download any remaining LFS binary directly from GitHub Media / LFS CDN
+    token = _get_github_token()
+    headers = {"User-Agent": "DoseWeave-Setup/1.0"}
+    if token:
+        headers["Authorization"] = f"token {token}"
+
+    for rel_path, meta in lfs_items:
+        full_path = os.path.join(ROOT_DIR, rel_path.replace("/", os.sep))
+        expected_size = int(meta["bytes"])
+        expected_sha = meta["sha256"]
+        if not _is_lfs_pointer_or_invalid(full_path, expected_size) and sha256_file(full_path) == expected_sha:
+            continue
+
+        os.makedirs(os.path.dirname(full_path), exist_ok=True)
+        media_url = f"https://media.githubusercontent.com/media/{repo}/main/{rel_path}"
+        print(f"Downloading Git LFS binary {rel_path} ({expected_size:,} bytes) from {media_url}...")
+        with requests.get(media_url, headers=headers, stream=True, timeout=180) as resp:
+            resp.raise_for_status()
+            with open(full_path, "wb") as out_f:
+                for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                    if chunk:
+                        out_f.write(chunk)
+        got_sha = sha256_file(full_path)
+        if got_sha != expected_sha:
+            raise RuntimeError(f"Downloaded LFS artifact {rel_path} failed SHA-256 check ({got_sha} != {expected_sha}).")
+
+
 def verify_all_artifacts(manifest: dict, strict: bool = True) -> bool:
     ok = True
     print("\n=== Verifying Runtime Artifact Integrity (SHA-256) ===")
@@ -169,6 +236,9 @@ def setup_runtime(
         return
 
     ensure_env_templates()
+
+    # 0. Restore Git LFS model binaries if Render/clone left LFS pointer stubs
+    _restore_git_lfs_artifacts(manifest)
 
     # 1. Restore runtime bundle (clinical_knowledge.db + scheduling_knowledge.parquet) if missing
     need_runtime_bundle = any(

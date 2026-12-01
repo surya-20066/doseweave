@@ -46,6 +46,20 @@ from services.reminder_service import reminder_service
 def ensure_core_services_ready():
     init_db()
     reminder_service.start_background_worker()
+    try:
+        import logging
+        from services.runtime_diagnostics import get_runtime_diagnostics
+        diag = get_runtime_diagnostics(verify_checksums=False)
+        ok_cnt = sum(1 for a in diag["artifacts"].values() if a.get("ok"))
+        tot_cnt = len(diag["artifacts"])
+        logging.getLogger("doseweave").info(
+            "Startup diagnostics: artifacts=%s/%s clinical_db=%s risk_model=%s onnx=%s sched_parquet=%s supabase=%s gemini=%s",
+            ok_cnt, tot_cnt, diag["clinical_db"].get("available"),
+            diag["risk_model_ok"], diag["onnx_inference_ok"], diag["scheduling_parquet_ok"],
+            diag["env_readiness"].get("supabase_configured"), diag["env_readiness"].get("gemini_configured"),
+        )
+    except Exception:
+        pass
     return True
 
 ensure_core_services_ready()

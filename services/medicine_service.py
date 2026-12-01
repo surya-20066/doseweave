@@ -739,7 +739,7 @@ Return strictly valid JSON:
         if not gemini_service.is_available():
             return {
                 "status": "OCR_UNAVAILABLE",
-                "error": "Prescription image OCR requires Gemini Vision API (GOOGLE_API_KEY not configured).",
+                "error": "Prescription image OCR requires Gemini Vision API (GOOGLE_API_KEY or GEMINI_API_KEY not configured).",
                 "medications": [],
                 "uncertain_fields": ["Use Search Medicine or Manual Entry to add prescription items."],
             }

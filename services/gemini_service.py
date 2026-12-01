@@ -82,7 +82,11 @@ IMPORTANT SAFETY GUARDRAILS:
 
 class GeminiService:
     def __init__(self, api_key: Optional[str] = None):
-        self.api_key = api_key or os.getenv("GOOGLE_API_KEY", "")
+        self.api_key = (
+            (api_key or "").strip()
+            or os.getenv("GOOGLE_API_KEY", "").strip()
+            or os.getenv("GEMINI_API_KEY", "").strip()
+        )
         self._model = None
         self.configuration_error = None
         self._initialized = False

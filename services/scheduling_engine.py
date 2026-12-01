@@ -540,11 +540,15 @@ class SchedulingEngine:
                     clinical_review_required=False,
                 ))
 
-        # 4. Query DDInter 2.0 directly for any remaining pairs
+        # 4. Query DDInter 2.0 directly for any remaining pairs (fail-closed if clinical_knowledge.db missing)
         try:
             from services.clinical_knowledge_service import clinical_knowledge_service
             from services.clinical_verification_service import _DRUG_SYNONYMS
-            if clinical_knowledge_service.is_available():
+            if not clinical_knowledge_service.is_available():
+                unresolved_notes.append(
+                    "Clinical knowledge database (clinical_knowledge.db) is unavailable or corrupted; automated interaction verification and schedule activation are blocked."
+                )
+            elif clinical_knowledge_service.is_available():
                 for i in range(n):
                     for j in range(i + 1, n):
                         m1, m2 = medications[i], medications[j]

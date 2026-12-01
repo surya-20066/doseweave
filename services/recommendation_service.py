@@ -71,6 +71,17 @@ class RecommendationService:
         # -------------------------------------------------------------
         # TIER 2: WHAT TO REVIEW (Medications & Dosage Adherence)
         # -------------------------------------------------------------
+        try:
+            from services.clinical_knowledge_service import clinical_knowledge_service
+            if not clinical_knowledge_service.is_available():
+                recommendations.append({
+                    "category": "WHAT TO REVIEW",
+                    "text": "Clinical Knowledge Database Unavailable: Verified drug-interaction and monograph databases could not be loaded. Do not rely on automated safety clearance; consult a pharmacist or physician.",
+                    "priority": "Critical",
+                })
+        except Exception:
+            pass
+
         if len(medications) >= 4:
             recommendations.append({
                 "category": "WHAT TO REVIEW",
