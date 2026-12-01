@@ -15,6 +15,12 @@ from typing import Any, Dict, Optional, Tuple
 
 import requests
 
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
 from database.database import (
     consume_pkce_state,
     create_user,
@@ -61,7 +67,10 @@ class SupabaseAuthService:
 
     def _config(self) -> Tuple[str, str, str, bool]:
         url = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
-        key = os.getenv("SUPABASE_PUBLISHABLE_KEY", "").strip()
+        key = (
+            os.getenv("SUPABASE_PUBLISHABLE_KEY", "").strip()
+            or os.getenv("SUPABASE_ANON_KEY", "").strip()
+        )
         render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
         redirect = (
             os.getenv("SUPABASE_REDIRECT_URL", "").strip()
@@ -96,7 +105,7 @@ class SupabaseAuthService:
         """Generates a PKCE-protected Google OAuth authorization URL via Supabase."""
         url, key, redirect_base, _ = self._config()
         if not url or not key:
-            return False, "Supabase authentication is not configured in .env."
+            return False, "Supabase authentication is not configured. Set SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY in your environment variables (or .env locally)."
 
         state = secrets.token_urlsafe(24)
         code_verifier = secrets.token_urlsafe(48)
