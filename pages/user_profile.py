@@ -546,6 +546,7 @@ def render_user_profile():
             rem_freq = st.selectbox("Reminder Frequency", options=freq_opts, index=freq_opts.index(cur_freq) if cur_freq in freq_opts else 1)
 
             missed_fu = st.checkbox("Missed-Dose Follow-Up Notifications", value=bool(prefs.get("missed_dose_followup_enabled", 1)))
+            daily_sum = st.checkbox("Daily Medication Summary", value=bool(prefs.get("daily_summary_enabled", 0)))
             priv_opts = ["private", "detailed"]
             cur_priv = prefs.get("email_privacy_mode") or "private"
             email_priv = st.selectbox(
@@ -594,6 +595,7 @@ def render_user_profile():
             quiet_hours_end=qh_end,
             reminder_frequency=rem_freq,
             missed_dose_followup_enabled=missed_fu,
+            daily_summary_enabled=daily_sum,
             default_snooze_minutes=def_snooze,
             email_privacy_mode=email_priv,
             cat_medication_reminders=cat_med,
@@ -604,6 +606,7 @@ def render_user_profile():
             cat_account_notifications=cat_acct,
         )
         if ok_save:
+            reminder_service.sync_user_preferences_queue(user_id)
             if cat_acct:
                 create_in_app_notification(
                     user_id=user_id,

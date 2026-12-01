@@ -216,7 +216,7 @@ class TestNotificationSystemUpgrade(unittest.TestCase):
             horizon_days=1,
             base_date="2026-12-01",
         )
-        with patch.object(email_service, "send_email", return_value=(False, "SMTP timeout")):
+        with patch.object(email_service, "send_email_detailed", return_value={"ok": False, "provider": "brevo", "message_id": "", "message": "API timeout"}):
             res = reminder_service.process_due_reminders("w-email", now_utc=datetime.datetime(2026, 12, 1, 8, 5, tzinfo=datetime.timezone.utc))
             self.assertGreaterEqual(res["failed"], 1)
 
@@ -288,6 +288,129 @@ class TestNotificationSystemUpgrade(unittest.TestCase):
         )
         dose_a = get_scheduled_doses(schedule_id=sched_id, date_str="2026-12-01")[0]
         self.assertFalse(reminder_service.mark_dose_taken(dose_a["id"], user_id=uid_b, patient_id=pid_b))
+
+    def test_08_brevo_resend_rest_api_and_privacy_templates(self):
+        from unittest.mock import MagicMock
+
+        # Missing config never simulates success
+        with patch.dict(os.environ, {"EMAIL_PROVIDER": "auto", "BREVO_API_KEY": "", "BREVO_SENDER_EMAIL": "", "RESEND_API_KEY": "", "SMTP_HOST": ""}, clear=False):
+            ok_c, msg_c = email_service.is_configured()
+            self.assertFalse(ok_c)
+            res_fail = email_service.send_email_detailed("patient@example.com", "medication_reminder", {})
+            self.assertFalse(res_fail["ok"])
+
+        # Privacy-preserving vs detailed template + Render production URL
+        with patch.dict(os.environ, {"APP_BASE_URL": "https://doseweave.onrender.com"}, clear=False):
+            _, txt_priv, html_priv = email_service.render_template(
+                "medication_reminder",
+                {
+                    "patient_name": "Alice",
+                    "medicine_name": "Warfarin",
+                    "dose_amount": "5 mg",
+                    "scheduled_time": "08:00",
+                    "timezone": "Asia/Kolkata",
+                    "instructions": "Take with water",
+                    "privacy_mode": "private",
+                },
+            )
+            self.assertNotIn("Warfarin", txt_priv)
+            self.assertNotIn("Warfarin", html_priv)
+            self.assertIn("https://doseweave.onrender.com/?page=ai_reminder", html_priv)
+            self.assertIn("08:00 (Asia/Kolkata)", txt_priv)
+
+            _, txt_det, _ = email_service.render_template(
+                "medication_reminder",
+                {
+                    "patient_name": "Alice",
+                    "medicine_name": "Warfarin",
+                    "dose_amount": "5 mg",
+                    "scheduled_time": "08:00",
+                    "timezone": "Asia/Kolkata",
+                    "instructions": "Take with water",
+                    "privacy_mode": "detailed",
+                },
+            )
+            self.assertIn("Warfarin", txt_det)
+            self.assertIn("Take with water", txt_det)
+
+        # Brevo REST API integration
+        brevo_ok = MagicMock(ok=True, status_code=201, content=b"{}", json=lambda: {"messageId": "<brevo-123>"})
+        with patch.dict(os.environ, {"EMAIL_PROVIDER": "brevo", "BREVO_API_KEY": "xkeysib-test", "BREVO_SENDER_EMAIL": "reminders@doseweave.ai"}, clear=False):
+            with patch("services.email_service.requests.post", return_value=brevo_ok) as mock_post:
+                res_b = email_service.send_email_detailed("patient@example.com", "medication_reminder", {"patient_name": "Alice", "scheduled_time": "08:00"})
+            self.assertTrue(res_b["ok"])
+            self.assertEqual(res_b["provider"], "brevo")
+            self.assertEqual(res_b["message_id"], "<brevo-123>")
+            self.assertIn("api.brevo.com/v3/smtp/email", mock_post.call_args[0][0])
+
+        # Resend REST API integration
+        resend_ok = MagicMock(ok=True, status_code=200, content=b"{}", json=lambda: {"id": "re_456"})
+        with patch.dict(os.environ, {"EMAIL_PROVIDER": "resend", "RESEND_API_KEY": "re_test_key"}, clear=False):
+            with patch("services.email_service.requests.post", return_value=resend_ok) as mock_post:
+                res_r = email_service.send_email_detailed("patient@example.com", "daily_summary", {"patient_name": "Alice", "dose_count": 2, "summary_date": "2026-12-01"})
+            self.assertTrue(res_r["ok"])
+            self.assertEqual(res_r["provider"], "resend")
+            self.assertEqual(res_r["message_id"], "re_456")
+            self.assertIn("api.resend.com/emails", mock_post.call_args[0][0])
+
+    def test_09_preference_sync_missed_alert_and_daily_summary(self):
+        uid, pid = self._make_patient_owner("pref_sync")
+        conn = get_db_connection()
+        conn.execute("UPDATE users SET email_verified = 1 WHERE user_id = ?", (uid,))
+        conn.commit()
+        conn.close()
+
+        # Create schedule while email_enabled=0 -> only in_app reminders created
+        save_reminder_preferences(uid, in_app_enabled=True, email_enabled=False, reminder_lead_minutes=0, timezone="UTC")
+        create_or_update_schedule(
+            patient_id=pid,
+            user_id=uid,
+            schedule_name="Pref Sync Test",
+            status="active",
+            schedule_data_json="{}",
+            conflict_warnings_json="[]",
+            doses=[{"medicine_name": "Atorvastatin", "dose_amount": "20 mg", "scheduled_time": "20:00"}],
+            horizon_days=1,
+            base_date="2099-01-01",
+        )
+        conn = get_db_connection()
+        email_cnt_before = conn.execute("SELECT COUNT(*) FROM reminder_notifications WHERE user_id = ? AND channel = 'email'", (uid,)).fetchone()[0]
+        conn.close()
+        self.assertEqual(email_cnt_before, 0)
+
+        # Enable email_enabled + daily_summary_enabled -> sync_user_preferences_queue creates email reminder
+        save_reminder_preferences(uid, in_app_enabled=True, email_enabled=True, reminder_lead_minutes=15, daily_summary_enabled=True, timezone="UTC")
+        sync_res = reminder_service.sync_user_preferences_queue(uid)
+        self.assertGreaterEqual(sync_res["created"], 1)
+
+        # Missed-dose alert + daily summary deduplication
+        create_or_update_schedule(
+            patient_id=pid,
+            user_id=uid,
+            schedule_name="Overdue & Summary",
+            status="active",
+            schedule_data_json="{}",
+            conflict_warnings_json="[]",
+            doses=[{"medicine_name": "Atorvastatin", "dose_amount": "20 mg", "scheduled_time": "08:00"}],
+            horizon_days=1,
+            base_date="2026-12-01",
+        )
+        with patch.object(email_service, "send_email_detailed", return_value={"ok": True, "provider": "brevo", "message_id": "m1", "message": "Accepted"}):
+            reminder_service.process_due_reminders("w-summary", now_utc=datetime.datetime(2026, 12, 1, 9, 15, tzinfo=datetime.timezone.utc))
+            # Second run at 09:20 must not duplicate missed alert or daily summary
+            reminder_service.process_due_reminders("w-summary", now_utc=datetime.datetime(2026, 12, 1, 9, 20, tzinfo=datetime.timezone.utc))
+
+        conn = get_db_connection()
+        missed_cnt = conn.execute("SELECT COUNT(*) FROM notifications WHERE user_id = ? AND event_type = 'missed_medication'", (uid,)).fetchone()[0]
+        summary_cnt = conn.execute("SELECT COUNT(*) FROM notifications WHERE user_id = ? AND event_type = 'daily_summary'", (uid,)).fetchone()[0]
+        conn.close()
+        self.assertEqual(missed_cnt, 1)
+        self.assertEqual(summary_cnt, 1)
+
+        admin_m = get_admin_notification_metrics()
+        self.assertIn("confirmed_deliveries", admin_m)
+        self.assertIn("retry_attempts", admin_m)
+        self.assertGreaterEqual(admin_m["accepted_submissions"], 1)
 
 
 if __name__ == "__main__":

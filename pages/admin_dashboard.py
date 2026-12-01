@@ -696,20 +696,25 @@ def _render_notifications(user):
     metrics = get_admin_notification_metrics()
 
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Total Reminder Events", metrics["total_reminder_events"])
-    m2.metric("Pending / Snoozed", metrics["pending_reminders"])
-    m3.metric("Retry Queue", metrics["retry_queue"])
-    m4.metric("Failed Events", metrics["failed_events"])
+    m1.metric("Pending / Snoozed", metrics["pending_reminders"])
+    m2.metric("Emails Accepted by Provider", metrics["accepted_submissions"])
+    m3.metric("Confirmed Deliveries", metrics["confirmed_deliveries"])
+    m4.metric("Failed Emails / Attempts", f"{metrics['failed_events']} / {metrics['failed_attempts']}")
 
     m5, m6, m7, m8 = st.columns(4)
-    m5.metric("SMTP Accepted Submissions", metrics["accepted_submissions"])
-    m6.metric("Failed Delivery Attempts", metrics["failed_attempts"])
+    m5.metric("Retry Queue / Attempts", f"{metrics['retry_queue']} / {metrics['retry_attempts']}")
+    m6.metric("Total Reminder Events", metrics["total_reminder_events"])
     m7.metric("Active Schedules", metrics["active_reminder_schedules"])
     m8.metric("Email Opt-Ins / Verified", f"{metrics['email_opt_ins']} / {metrics['verified_emails']}")
 
-    st.markdown("##### ⚙️ Reminder Worker Heartbeats")
+    st.markdown("##### ⚙️ Reminder Worker Status & Last Execution")
     hbs = metrics.get("worker_heartbeats") or []
     if hbs:
+        latest_hb = hbs[0]
+        st.caption(
+            f"Latest Worker: `{latest_hb.get('worker_id')}` | Status: **{str(latest_hb.get('status', 'unknown')).upper()}** | "
+            f"Last Heartbeat: `{latest_hb.get('last_heartbeat_at') or 'N/A'}` | Processed: `{latest_hb.get('processed_count', 0)}`"
+        )
         st.dataframe(pd.DataFrame(hbs), use_container_width=True, hide_index=True)
     else:
         st.info("No external reminder worker heartbeat recorded yet. Run `python workers/reminder_worker.py`.")

@@ -307,6 +307,7 @@ def _run_migrations(conn):
         ("quiet_hours_end", "TEXT DEFAULT '07:00'"),
         ("reminder_frequency", "TEXT DEFAULT 'standard'"),
         ("missed_dose_followup_enabled", "INTEGER DEFAULT 1"),
+        ("daily_summary_enabled", "INTEGER DEFAULT 0"),
         ("default_snooze_minutes", "INTEGER DEFAULT 15"),
         ("email_privacy_mode", "TEXT DEFAULT 'private'"),
         ("cat_medication_reminders", "INTEGER DEFAULT 1"),
@@ -2068,6 +2069,7 @@ def save_reminder_preferences(
     quiet_hours_end: str = "07:00",
     reminder_frequency: str = "standard",
     missed_dose_followup_enabled: bool = True,
+    daily_summary_enabled: bool = False,
     default_snooze_minutes: int = 15,
     email_privacy_mode: str = "private",
     cat_medication_reminders: bool = True,
@@ -2085,11 +2087,11 @@ def save_reminder_preferences(
                 user_id, in_app_enabled, email_enabled, email_address,
                 browser_enabled, sound_enabled, reminder_lead_minutes,
                 timezone, preferred_language, quiet_hours_enabled, quiet_hours_start, quiet_hours_end,
-                reminder_frequency, missed_dose_followup_enabled, default_snooze_minutes, email_privacy_mode,
+                reminder_frequency, missed_dose_followup_enabled, daily_summary_enabled, default_snooze_minutes, email_privacy_mode,
                 cat_medication_reminders, cat_clinical_alerts, cat_schedule_updates,
                 cat_health_assessments, cat_refill_reminders, cat_account_notifications,
                 updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
             ON CONFLICT(user_id) DO UPDATE SET
                 in_app_enabled = excluded.in_app_enabled,
                 email_enabled = excluded.email_enabled,
@@ -2104,6 +2106,7 @@ def save_reminder_preferences(
                 quiet_hours_end = excluded.quiet_hours_end,
                 reminder_frequency = excluded.reminder_frequency,
                 missed_dose_followup_enabled = excluded.missed_dose_followup_enabled,
+                daily_summary_enabled = excluded.daily_summary_enabled,
                 default_snooze_minutes = excluded.default_snooze_minutes,
                 email_privacy_mode = excluded.email_privacy_mode,
                 cat_medication_reminders = excluded.cat_medication_reminders,
@@ -2128,6 +2131,7 @@ def save_reminder_preferences(
             (quiet_hours_end or "07:00").strip(),
             (reminder_frequency or "standard").strip(),
             1 if missed_dose_followup_enabled else 0,
+            1 if daily_summary_enabled else 0,
             int(default_snooze_minutes),
             (email_privacy_mode or "private").strip(),
             1 if cat_medication_reminders else 0,
@@ -2144,6 +2148,102 @@ def save_reminder_preferences(
         return False
     finally:
         conn.close()
+
+
+def sync_pending_reminders_for_user(user_id: int) -> Dict[str, int]:
+    """
+    Synchronizes pending reminder_notifications for all future scheduled doses
+    belonging to user_id when notification preferences (email_enabled, in_app_enabled,
+    reminder_lead_minutes, cat_medication_reminders) change.
+    """
+    import datetime as _dt
+    conn = get_db_connection()
+    created = 0
+    updated = 0
+    cancelled = 0
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM reminder_preferences WHERE user_id = ?", (user_id,))
+        prow = cur.fetchone()
+        pref = dict(prow) if prow else {"in_app_enabled": 1, "email_enabled": 0, "reminder_lead_minutes": 0, "cat_medication_reminders": 1}
+        cur.execute("SELECT COALESCE(email_verified, 0) AS email_verified FROM users WHERE user_id = ?", (user_id,))
+        urow = cur.fetchone()
+        email_verified = bool(urow and urow["email_verified"])
+
+        cat_ok = bool(pref.get("cat_medication_reminders", 1))
+        in_app_ok = cat_ok and bool(pref.get("in_app_enabled", 1))
+        email_ok = cat_ok and bool(pref.get("email_enabled", 0)) and email_verified
+        lead_mins = int(pref.get("reminder_lead_minutes") or 0)
+        now_iso = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        if not in_app_ok:
+            cur.execute("""
+                UPDATE reminder_notifications
+                SET delivery_status = 'cancelled', error_message = 'In-app reminders disabled by user preference'
+                WHERE user_id = ? AND channel = 'in_app' AND delivery_status IN ('pending', 'due', 'retry_scheduled')
+            """, (user_id,))
+            cancelled += cur.rowcount
+
+        if not email_ok:
+            cur.execute("""
+                UPDATE reminder_notifications
+                SET delivery_status = 'cancelled', error_message = 'Email reminders disabled or email unverified'
+                WHERE user_id = ? AND channel = 'email' AND delivery_status IN ('pending', 'due', 'retry_scheduled')
+            """, (user_id,))
+            cancelled += cur.rowcount
+
+        cur.execute("""
+            SELECT d.id, d.schedule_id, COALESCE(d.schedule_version, 1) AS schedule_version,
+                   d.patient_id, d.scheduled_timestamp_utc
+            FROM scheduled_doses d
+            JOIN medication_schedules ms ON d.schedule_id = ms.id
+            LEFT JOIN patients p ON d.patient_id = p.id
+            WHERE COALESCE(ms.user_id, p.user_id) = ?
+              AND ms.status IN ('active', 'confirmed')
+              AND d.status = 'scheduled'
+              AND d.scheduled_timestamp_utc IS NOT NULL
+              AND d.scheduled_timestamp_utc >= ?
+        """, (user_id, now_iso))
+        future_doses = [dict(r) for r in cur.fetchall()]
+
+        active_channels = []
+        if in_app_ok:
+            active_channels.append("in_app")
+        if email_ok:
+            active_channels.append("email")
+
+        for d in future_doses:
+            try:
+                dt_utc = _dt.datetime.fromisoformat(str(d["scheduled_timestamp_utc"]).replace("Z", "+00:00"))
+                remind_iso = (dt_utc - _dt.timedelta(minutes=lead_mins)).astimezone(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            except Exception:
+                remind_iso = str(d["scheduled_timestamp_utc"])
+
+            for ch in active_channels:
+                cur.execute("""
+                    SELECT id, delivery_status FROM reminder_notifications
+                    WHERE scheduled_dose_id = ? AND channel = ? AND event_type = 'dose_due'
+                    ORDER BY id DESC LIMIT 1
+                """, (d["id"], ch))
+                existing = cur.fetchone()
+                if existing and existing["delivery_status"] in ("pending", "due"):
+                    cur.execute("UPDATE reminder_notifications SET scheduled_for = ? WHERE id = ?", (remind_iso, existing["id"]))
+                    updated += cur.rowcount
+                elif not existing:
+                    idem = f"dose:{d['id']}:v{d['schedule_version']}:{ch}:due:lead{lead_mins}"
+                    cur.execute("""
+                        INSERT OR IGNORE INTO reminder_notifications (
+                            scheduled_dose_id, schedule_id, schedule_version, user_id, patient_id,
+                            channel, event_type, idempotency_key, scheduled_for, delivery_status
+                        ) VALUES (?, ?, ?, ?, ?, ?, 'dose_due', ?, ?, 'pending')
+                    """, (d["id"], d["schedule_id"], d["schedule_version"], user_id, d["patient_id"], ch, idem, remind_iso))
+                    created += cur.rowcount
+
+        conn.commit()
+        return {"created": created, "updated": updated, "cancelled": cancelled}
+    finally:
+        conn.close()
+
 
 def create_reminder_notification(
     scheduled_dose_id: int,
@@ -2578,8 +2678,12 @@ def get_admin_notification_metrics() -> Dict[str, Any]:
         failed_events = int(cur.fetchone()[0])
         cur.execute("SELECT COUNT(*) FROM delivery_attempts WHERE status = 'failed'")
         failed_attempts = int(cur.fetchone()[0])
+        cur.execute("SELECT COUNT(*) FROM delivery_attempts WHERE status = 'retry_scheduled'")
+        retry_attempts = int(cur.fetchone()[0])
         cur.execute("SELECT COUNT(*) FROM delivery_attempts WHERE status IN ('email_accepted', 'sent')")
         accepted_submissions = int(cur.fetchone()[0])
+        cur.execute("SELECT COUNT(*) FROM delivery_attempts WHERE status = 'delivered'")
+        confirmed_deliveries = int(cur.fetchone()[0])
         cur.execute("SELECT COUNT(*) FROM medication_schedules WHERE status IN ('active', 'confirmed')")
         active_schedules = int(cur.fetchone()[0])
         cur.execute("SELECT COUNT(*) FROM reminder_preferences WHERE email_enabled = 1")
@@ -2592,9 +2696,11 @@ def get_admin_notification_metrics() -> Dict[str, Any]:
             "total_reminder_events": total_events,
             "pending_reminders": pending_reminders,
             "retry_queue": retry_queue,
+            "retry_attempts": retry_attempts,
             "failed_events": failed_events,
             "failed_attempts": failed_attempts,
             "accepted_submissions": accepted_submissions,
+            "confirmed_deliveries": confirmed_deliveries,
             "active_reminder_schedules": active_schedules,
             "email_opt_ins": email_opt_ins,
             "verified_emails": verified_emails,
