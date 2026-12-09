@@ -555,8 +555,8 @@ def _render_users(user):
                     else:
                         ok, msg = admin_service.set_user_account_status(sel_uid, new_st, user["user_id"], reason)
                         if ok:
-                            st.success(msg)
-                            time.sleep(0.8)
+                            from utils.ui_feedback import flash_feedback
+                            flash_feedback(msg, icon="🛡️", scope_key="global")
                             st.rerun()
                         else:
                             st.error(msg)
@@ -742,8 +742,8 @@ def _render_notifications(user):
             if st.button(f"Retry #{retry_id}", type="primary"):
                 ok, msg = admin_service.retry_notification(retry_id, user["user_id"])
                 if ok:
-                    st.success(msg)
-                    time.sleep(0.8)
+                    from utils.ui_feedback import flash_feedback
+                    flash_feedback(msg, icon="🔄", scope_key="global")
                     st.rerun()
                 else:
                     st.error(msg)

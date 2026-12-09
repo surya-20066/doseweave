@@ -50,6 +50,7 @@ def _evaluate_emergency_context(user_id: int | None) -> tuple[bool, list[str]]:
     if (history is None or st.session_state.get("assessment_dirty", False)) and patient_id:
         history = get_assessment_history(patient_id)
         st.session_state.assessment_history = history
+        st.session_state.assessment_dirty = False
     history = history or []
 
     latest_assessment = history[0] if history else st.session_state.get("last_prediction")

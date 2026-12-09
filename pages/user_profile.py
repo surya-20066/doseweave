@@ -21,6 +21,7 @@ from database.database import (
     get_adherence_records,
     DB_PATH
 )
+from utils.ui_feedback import flash_feedback, consume_feedback
 
 def format_member_date(created_at_val) -> str:
     """Formats database created_at timestamp into Month Year."""
@@ -51,6 +52,7 @@ def render_user_profile():
         return
 
     user_id = user.get("user_id")
+    consume_feedback(scope_key="prof_acct", inline=True, toast=True)
     fresh_user = get_user_by_id(user_id) or user
     patient = get_patient_by_user(user_id)
 
@@ -159,7 +161,7 @@ def render_user_profile():
                     st.session_state.user["full_name"] = new_name.strip()
                     st.session_state.user["email"] = new_email.strip().lower()
                     st.session_state.profile_action_mode = None
-                    st.success("Profile updated successfully!")
+                    flash_feedback("Profile updated successfully!", icon="✅", scope_key="prof_acct")
                     st.rerun()
                 else:
                     st.error(msg)
@@ -194,7 +196,7 @@ def render_user_profile():
                     success, msg = change_user_password(user_id, curr_pwd, new_pwd)
                     if success:
                         st.session_state.profile_action_mode = None
-                        st.success("Password changed successfully!")
+                        flash_feedback("Password changed successfully!", icon="🔑", scope_key="prof_acct")
                         st.rerun()
                     else:
                         st.error(msg)
@@ -579,6 +581,8 @@ def render_user_profile():
 
         save_notif_prefs = st.form_submit_button("SAVE NOTIFICATION SETTINGS", type="primary", use_container_width=True)
 
+    consume_feedback(scope_key="prof_notif", inline=True, toast=True)
+
     if save_notif_prefs:
         ok_save = save_reminder_preferences(
             user_id=user_id,
@@ -620,7 +624,7 @@ def render_user_profile():
                     action_label="Notification Settings",
                 )
             log_audit_event(user_id, "NOTIFICATION_PREFS_UPDATED", "reminder_preferences", user_id, "Updated notification preferences")
-            st.success("Notification settings saved.")
+            flash_feedback("Notification settings saved!", icon="🔔", scope_key="prof_notif")
             st.rerun()
         else:
             st.error("Failed to save notification settings.")
@@ -659,6 +663,7 @@ def render_user_profile():
 
     # Email Verification & Test Delivery
     with st.expander("📧 Email Verification & Test Delivery", expanded=False):
+        consume_feedback(scope_key="prof_verify", inline=True, toast=True)
         smtp_ok, smtp_msg = email_service.is_configured()
         st.markdown(f"**Registered Email:** `{registered_email}` &nbsp;|&nbsp; **Verification Status:** `{'VERIFIED' if is_email_verified else 'UNVERIFIED'}`")
         st.caption("Verification codes, test emails, and email notifications are sent directly to your registered email address.")
@@ -672,6 +677,7 @@ def render_user_profile():
                     else:
                         ok_v, msg_v = reminder_service.request_email_verification(user_id, registered_email)
                         if ok_v:
+                            if hasattr(st, "toast"): st.toast(msg_v, icon="📨")
                             st.success(msg_v)
                         else:
                             st.error(msg_v)
@@ -679,7 +685,7 @@ def render_user_profile():
                 if st.button("✓ Verify Email", key="btn_confirm_email_verify", use_container_width=True, type="primary"):
                     ok_c, msg_c = reminder_service.confirm_email_verification(user_id, v_code)
                     if ok_c:
-                        st.success(msg_c)
+                        flash_feedback(msg_c, icon="✅", scope_key="prof_verify")
                         st.rerun()
                     else:
                         st.error(msg_c)
@@ -692,6 +698,7 @@ def render_user_profile():
                 else:
                     ok_t, msg_t = reminder_service.send_test_email(user_id, registered_email)
                     if ok_t:
+                        if hasattr(st, "toast"): st.toast(msg_t, icon="📤")
                         st.success(msg_t)
                     else:
                         st.error(msg_t)

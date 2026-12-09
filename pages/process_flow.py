@@ -36,7 +36,12 @@ def render_process_flow():
 
     # Fast reliable bundle retrieval
     bundle = st.session_state.get("patient_bundle")
-    if not bundle or not bundle.get("patient") or st.session_state.get("patient_dirty", False):
+    if (
+        not bundle
+        or (bundle.get("patient") and bundle["patient"].get("user_id") != user_id)
+        or not bundle.get("patient")
+        or st.session_state.get("patient_dirty", False)
+    ):
         bundle = get_patient_bundle(user_id)
         st.session_state.patient_bundle = bundle
         st.session_state.patient_dirty = False

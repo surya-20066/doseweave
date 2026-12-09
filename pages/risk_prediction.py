@@ -181,10 +181,26 @@ def render_risk_prediction():
             default=str,
         ).encode("utf-8")
     ).hexdigest()
+    if (
+        not db_is_outdated
+        and latest_db
+        and latest_db.get("clinical_analysis")
+        and latest_db.get("patient_snapshot")
+        and st.session_state.get("last_assessment_input_sig") is None
+    ):
+        try:
+            snap_sig = hashlib.sha256(
+                json.dumps(latest_db["patient_snapshot"], sort_keys=True, default=str).encode("utf-8")
+            ).hexdigest()
+            if snap_sig == input_sig:
+                st.session_state.last_assessment_input_sig = input_sig
+        except Exception:
+            pass
+
     inputs_changed = st.session_state.get("last_assessment_input_sig") != input_sig
     needs_auto_run = (
         inputs_changed
-        or st.session_state.get("last_clinical_assessment") is None
+        or (st.session_state.get("last_clinical_assessment") is None and not (not db_is_outdated and latest_db and latest_db.get("clinical_analysis")))
         or db_is_outdated
         or not (latest_db and latest_db.get("clinical_analysis"))
     )
@@ -216,7 +232,9 @@ def render_risk_prediction():
             st.session_state.gemini_clinical_explanation = None
             if "patient_bundle" in st.session_state and st.session_state["patient_bundle"]:
                 st.session_state["patient_bundle"]["history"] = get_assessment_history(patient_id) or []
-            history = st.session_state["patient_bundle"]["history"]
+            history = st.session_state["patient_bundle"]["history"] if st.session_state.get("patient_bundle") else []
+            if reassess_clicked and hasattr(st, "toast"):
+                st.toast("Clinical risk analysis updated ⚡", icon="✅")
 
     assessment = st.session_state.get("last_clinical_assessment")
     if not assessment and latest_db and latest_db.get("clinical_analysis"):

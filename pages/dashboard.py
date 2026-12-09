@@ -4,10 +4,7 @@ Guides the authenticated user through the clinical safety journey with live prog
 """
 
 import streamlit as st
-from database.database import (
-    get_patient_by_user, get_patient_medications, get_patient_foods,
-    get_patient_symptoms, get_assessment_history
-)
+from database.database import get_patient_bundle
 from services.interaction_service import interaction_service
 from services.emergency_service import emergency_service
 from components.metric_cards import render_metrics_row
@@ -19,26 +16,39 @@ def render_dashboard():
     user_id = st.session_state.get("user_id", 1)
     user_name = user.get("full_name", "User") if user else "User"
 
-    # Fetch patient profile scoped to this user
-    patient = get_patient_by_user(user_id)
+    # Fetch cached patient bundle scoped to this user
+    bundle = st.session_state.get("patient_bundle")
+    if (
+        not bundle
+        or (bundle.get("patient") and bundle["patient"].get("user_id") != user_id)
+        or st.session_state.get("patient_dirty", False)
+    ):
+        bundle = get_patient_bundle(user_id)
+        st.session_state.patient_bundle = bundle
+        st.session_state.patient_dirty = False
+        st.session_state.last_interaction_data = None
+
+    patient = bundle.get("patient")
     has_patient_profile = (patient is not None)
 
-    patient_id = patient["id"] if has_patient_profile else None
-    medications = (get_patient_medications(patient_id, active_only=True) if has_patient_profile else []) or []
-    foods = (get_patient_foods(patient_id) if has_patient_profile else []) or []
-    symptoms = (get_patient_symptoms(patient_id) if has_patient_profile else []) or []
-    history = (get_assessment_history(patient_id) if has_patient_profile else []) or []
+    medications = (bundle.get("medications") if has_patient_profile else []) or []
+    foods = (bundle.get("foods") if has_patient_profile else []) or []
+    symptoms = (bundle.get("symptoms") if has_patient_profile else []) or []
+    history = (bundle.get("history") if has_patient_profile else []) or []
 
     has_prediction = len(history) > 0
     latest_assessment = history[0] if has_prediction else None
 
-    # Interactions & Emergency Triage
-    interaction_data = interaction_service.analyze_all(
-        medications=medications,
-        foods=foods,
-        conditions=patient.get("conditions", []) if patient else [],
-        allergies=patient.get("allergies", []) if patient else []
-    ) or {}
+    # Reuse session-cached interactions unless invalidated
+    interaction_data = st.session_state.get("last_interaction_data")
+    if not interaction_data:
+        interaction_data = interaction_service.analyze_all(
+            medications=medications,
+            foods=foods,
+            conditions=patient.get("conditions", []) if patient else [],
+            allergies=patient.get("allergies", []) if patient else []
+        ) or {}
+        st.session_state.last_interaction_data = interaction_data
     emergency_data = emergency_service.evaluate_emergency(symptoms) or {"is_emergency": False}
 
     # Top Welcome Bar

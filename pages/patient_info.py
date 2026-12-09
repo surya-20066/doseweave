@@ -22,6 +22,7 @@ from utils.constants import (
 )
 from utils.helpers import calculate_bmi
 from components.header import render_header
+from utils.ui_feedback import flash_feedback, consume_feedback, fragment_rerun
 
 
 def render_patient_info():
@@ -82,48 +83,56 @@ def render_patient_info():
     st.markdown("<div style='margin-top: 1.5rem;'></div>", unsafe_allow_html=True)
 
     # -------------------------------------------------------------------------
-    # 2. MEDICAL HISTORY, ORGAN FUNCTION & SPECIAL POPULATIONS
+    # 2. MEDICAL HISTORY, ORGAN FUNCTION & SPECIAL POPULATIONS (Fast Fragment)
     # -------------------------------------------------------------------------
-    st.markdown("### 🩺 2. Medical Information & History")
-    existing_conds = patient.get("conditions", []) if patient else []
-    selected_conditions = []
+    def _med_history_body():
+        st.markdown("### 🩺 2. Medical Information & History")
+        existing_conds = patient.get("conditions", []) if patient else []
+        selected_conditions = []
 
-    m_cols = st.columns(2)
-    for idx, cond in enumerate(CHRONIC_CONDITIONS):
-        with m_cols[idx % 2]:
-            checked = cond in existing_conds or any(cond.lower() in ec.lower() for ec in existing_conds)
-            if st.checkbox(cond, value=checked, key=f"cond_check_{idx}"):
-                selected_conditions.append(cond)
+        m_cols = st.columns(2)
+        for idx, cond in enumerate(CHRONIC_CONDITIONS):
+            with m_cols[idx % 2]:
+                checked = cond in existing_conds or any(cond.lower() in ec.lower() for ec in existing_conds)
+                if st.checkbox(cond, value=checked, key=f"cond_check_{idx}"):
+                    selected_conditions.append(cond)
 
-    other_default = ", ".join([ec for ec in existing_conds if ec not in CHRONIC_CONDITIONS])
-    other_conds_txt = st.text_input("Other Medical Conditions (comma-separated)", value=other_default, placeholder="e.g. Hypothyroidism, High cholesterol")
-    if other_conds_txt.strip():
-        for item in other_conds_txt.split(","):
-            if item.strip() and item.strip() not in selected_conditions:
-                selected_conditions.append(item.strip())
+        other_default = ", ".join([ec for ec in existing_conds if ec not in CHRONIC_CONDITIONS])
+        other_conds_txt = st.text_input("Other Medical Conditions (comma-separated)", value=other_default, placeholder="e.g. Hypothyroidism, High cholesterol")
+        if other_conds_txt.strip():
+            for item in other_conds_txt.split(","):
+                if item.strip() and item.strip() not in selected_conditions:
+                    selected_conditions.append(item.strip())
 
-    org_c1, org_c2, org_c3 = st.columns(3)
-    with org_c1:
-        k_opts = ["Unknown", "None", "Mild impairment", "Chronic kidney disease", "Dialysis"]
-        k_val = (patient or {}).get("kidney_condition", "Unknown")
-        k_idx = k_opts.index(k_val) if k_val in k_opts else 0
-        kidney_cond = st.selectbox("Kidney Condition", options=k_opts, index=k_idx)
-    with org_c2:
-        l_opts = ["Unknown", "None", "Mild impairment", "Fatty liver / Hepatitis", "Cirrhosis / Severe liver disease"]
-        l_val = (patient or {}).get("liver_condition", "Unknown")
-        l_idx = l_opts.index(l_val) if l_val in l_opts else 0
-        liver_cond = st.selectbox("Liver Condition", options=l_opts, index=l_idx)
-    with org_c3:
-        preg_opts = ["Not applicable", "No", "Pregnant", "Breastfeeding", "Unknown"]
-        preg_val = (patient or {}).get("pregnancy_status", "Not applicable")
-        preg_idx = preg_opts.index(preg_val) if preg_val in preg_opts else 0
-        preg_status = st.selectbox("Pregnancy / Breastfeeding", options=preg_opts, index=preg_idx)
+        org_c1, org_c2, org_c3 = st.columns(3)
+        with org_c1:
+            k_opts = ["Unknown", "None", "Mild impairment", "Chronic kidney disease", "Dialysis"]
+            k_val = (patient or {}).get("kidney_condition", "Unknown")
+            k_idx = k_opts.index(k_val) if k_val in k_opts else 0
+            kidney_cond = st.selectbox("Kidney Condition", options=k_opts, index=k_idx)
+        with org_c2:
+            l_opts = ["Unknown", "None", "Mild impairment", "Fatty liver / Hepatitis", "Cirrhosis / Severe liver disease"]
+            l_val = (patient or {}).get("liver_condition", "Unknown")
+            l_idx = l_opts.index(l_val) if l_val in l_opts else 0
+            liver_cond = st.selectbox("Liver Condition", options=l_opts, index=l_idx)
+        with org_c3:
+            preg_opts = ["Not applicable", "No", "Pregnant", "Breastfeeding", "Unknown"]
+            preg_val = (patient or {}).get("pregnancy_status", "Not applicable")
+            preg_idx = preg_opts.index(preg_val) if preg_val in preg_opts else 0
+            preg_status = st.selectbox("Pregnancy / Breastfeeding", options=preg_opts, index=preg_idx)
 
-    lab_notes = st.text_input(
-        "Relevant Laboratory Info (optional)",
-        value=(patient or {}).get("lab_notes") or "",
-        placeholder="e.g. eGFR 55 mL/min, HbA1c 7.1%, INR 2.4"
-    )
+        lab_notes = st.text_input(
+            "Relevant Laboratory Info (optional)",
+            value=(patient or {}).get("lab_notes") or "",
+            placeholder="e.g. eGFR 55 mL/min, HbA1c 7.1%, INR 2.4"
+        )
+        st.session_state["_pi_conditions"] = selected_conditions
+        st.session_state["_pi_organs"] = (kidney_cond, liver_cond, preg_status, lab_notes)
+
+    if hasattr(st, "fragment"):
+        st.fragment(_med_history_body)()
+    else:
+        _med_history_body()
 
     st.markdown("<div style='margin-top: 1.5rem;'></div>", unsafe_allow_html=True)
 
@@ -164,10 +173,14 @@ def render_patient_info():
             refreshed = get_patient_bundle(user_id)
             st.session_state.patient_bundle = refreshed
             st.session_state.med_list_state = list(refreshed.get("medications") or [])
+            st.session_state.patient_dirty = False
         else:
             st.session_state.med_list_state.append(payload)
-        st.session_state.patient_dirty = True
+            st.session_state.patient_dirty = True
+        st.session_state.last_interaction_data = None
+        st.session_state.last_clinical_assessment = None
         st.session_state.force_regenerate_schedule = True
+        st.session_state.pop("_proposed_sched_sig", None)
 
     st.markdown("### 💊 4. Multi-Medicine Intake & Recognition")
     st.caption("Identify, verify, and confirm medicines using Search, Image Scan, Prescription Upload, or Existing Medications.")
@@ -239,7 +252,7 @@ def render_patient_info():
                                 "food_timing": s_food,
                                 "relationship": "Prescribed",
                             })
-                            st.success(f"Added {h['drug_name']}!")
+                            flash_feedback(f"Added {h['drug_name']} to your active regimen!", icon="💊", scope_key="pi_meds")
                             st.rerun()
         elif search_q.strip():
             st.info("No verified matches found. Use '4. Existing Medicines' or manual entry below if needed.")
@@ -332,7 +345,7 @@ def render_patient_info():
                                     "med_status": "confirmed" if (r_dose.strip() and r_freq.strip()) else "draft",
                                     "relationship": "Prescribed",
                                 })
-                                st.success(f"Added {c_name}!")
+                                flash_feedback(f"Added {c_name} from scan to your active regimen!", icon="💊", scope_key="pi_meds")
                                 st.rerun()
 
     # 3. UPLOAD PRESCRIPTION (Image or Multi-page PDF)
@@ -394,7 +407,7 @@ def render_patient_info():
                                     "med_status": "confirmed" if (e_dose.strip() and e_freq.strip()) else "draft",
                                     "relationship": "Prescribed",
                                 })
-                                st.success(f"Added {e_name}!")
+                                flash_feedback(f"Added {e_name} from prescription to your active regimen!", icon="💊", scope_key="pi_meds")
                                 st.rerun()
 
     # 4. EXISTING MEDICINES & MANUAL ADD
@@ -437,12 +450,13 @@ def render_patient_info():
                     "is_prn": 1 if "prn" in m_freq.lower() or "as needed" in m_freq.lower() else 0,
                     "relationship": "Prescribed",
                 })
-                st.success(f"Added {m_name}!")
+                flash_feedback(f"Added {m_name.strip()} to your active regimen!", icon="💊", scope_key="pi_meds")
                 st.rerun()
 
     # Unified Multi-Medicine Review & Active Medications List
     review_meds = st.session_state.med_list_state
     st.markdown("---")
+    consume_feedback(scope_key="pi_meds", inline=True, toast=True)
     st.markdown(f"##### 📋 Multi-Medicine Review ({len(review_meds)} logged)")
     for idx_rv, m in enumerate(review_meds):
         c_m1, c_m2, c_m3 = st.columns([3, 2, 1])
@@ -453,131 +467,169 @@ def render_patient_info():
             st.caption(f"Dose: {m.get('prescribed_dosage') or 'Unspecified'} | Food: {m.get('food_timing', 'Independent')}")
         with c_m3:
             if st.button("🗑️ Archive", key=f"del_med_{m.get('id', idx_rv)}_{idx_rv}"):
+                removed_name = m.get("medicine_name", "medication")
                 if m.get("id") and patient_id:
                     archive_medication_for_user(m["id"], user_id)
                     refreshed = get_patient_bundle(user_id)
                     st.session_state.patient_bundle = refreshed
                     st.session_state.med_list_state = list(refreshed.get("medications") or [])
+                    st.session_state.patient_dirty = False
                 else:
                     st.session_state.med_list_state.pop(idx_rv)
-                st.session_state.patient_dirty = True
+                    st.session_state.patient_dirty = True
+                st.session_state.last_interaction_data = None
+                st.session_state.last_clinical_assessment = None
                 st.session_state.force_regenerate_schedule = True
+                st.session_state.pop("_proposed_sched_sig", None)
+                flash_feedback(f"Archived {removed_name}.", level="info", icon="🗑️", scope_key="pi_meds")
                 st.rerun()
 
-    # Patient Routine & Anchors Editor
+    # Patient Routine & Anchors Editor (Fast Partial Fragment)
     if patient_id:
         st.markdown("<div style='margin-top: 1.25rem;'></div>", unsafe_allow_html=True)
-        with st.expander("⚙️ Patient Daily Routine & Meal Anchors (Harmonizes Dosing Times)"):
-            st.caption("DoseWeave aligns morning, afternoon, and evening medication timings with your individual daily schedule.")
-            with st.form("patient_routine_form"):
-                r_c1, r_c2, r_c3 = st.columns(3)
-                with r_c1:
-                    w_time = st.text_input("Wake-up Time (HH:MM)", value=patient.get("wakeup_time") or "07:00")
-                    b_time = st.text_input("Bedtime (HH:MM)", value=patient.get("bedtime") or "22:00")
-                with r_c2:
-                    bf_time = st.text_input("Breakfast Time (HH:MM)", value=patient.get("breakfast_time") or "08:00")
-                    lu_time = st.text_input("Lunch Time (HH:MM)", value=patient.get("lunch_time") or "13:00")
-                with r_c3:
-                    dn_time = st.text_input("Dinner Time (HH:MM)", value=patient.get("dinner_time") or "20:00")
-                    tz_opts = ["UTC", "Asia/Kolkata", "America/New_York", "Europe/London"]
-                    cur_tz = patient.get("timezone") or "Asia/Kolkata"
-                    tz = st.selectbox("Time Zone", tz_opts, index=tz_opts.index(cur_tz) if cur_tz in tz_opts else 1)
+        def _routine_anchors_body():
+            with st.expander("⚙️ Patient Daily Routine & Meal Anchors (Harmonizes Dosing Times)"):
+                consume_feedback(scope_key="pi_routine", inline=True, toast=True)
+                st.caption("DoseWeave aligns morning, afternoon, and evening medication timings with your individual daily schedule.")
+                with st.form("patient_routine_form"):
+                    r_c1, r_c2, r_c3 = st.columns(3)
+                    with r_c1:
+                        w_time = st.text_input("Wake-up Time (HH:MM)", value=patient.get("wakeup_time") or "07:00")
+                        b_time = st.text_input("Bedtime (HH:MM)", value=patient.get("bedtime") or "22:00")
+                    with r_c2:
+                        bf_time = st.text_input("Breakfast Time (HH:MM)", value=patient.get("breakfast_time") or "08:00")
+                        lu_time = st.text_input("Lunch Time (HH:MM)", value=patient.get("lunch_time") or "13:00")
+                    with r_c3:
+                        dn_time = st.text_input("Dinner Time (HH:MM)", value=patient.get("dinner_time") or "20:00")
+                        tz_opts = ["UTC", "Asia/Kolkata", "America/New_York", "Europe/London"]
+                        cur_tz = patient.get("timezone") or "Asia/Kolkata"
+                        tz = st.selectbox("Time Zone", tz_opts, index=tz_opts.index(cur_tz) if cur_tz in tz_opts else 1)
 
-                r_sub = st.form_submit_button("SAVE ROUTINE ANCHORS", type="primary")
-                if r_sub:
-                    update_patient_routine(
-                        patient_id=patient_id,
-                        wakeup_time=w_time.strip(),
-                        bedtime=b_time.strip(),
-                        breakfast_time=bf_time.strip(),
-                        lunch_time=lu_time.strip(),
-                        dinner_time=dn_time.strip(),
-                        timezone=tz,
-                    )
-                    st.session_state.patient_dirty = True
-                    st.session_state.force_regenerate_schedule = True
-                    st.success("Routine updated! Schedule will align with your updated meal and sleep times.")
-                    st.rerun()
+                    r_sub = st.form_submit_button("SAVE ROUTINE ANCHORS", type="primary")
+                    if r_sub:
+                        update_patient_routine(
+                            patient_id=patient_id,
+                            wakeup_time=w_time.strip(),
+                            bedtime=b_time.strip(),
+                            breakfast_time=bf_time.strip(),
+                            lunch_time=lu_time.strip(),
+                            dinner_time=dn_time.strip(),
+                            timezone=tz,
+                        )
+                        patient.update({
+                            "wakeup_time": w_time.strip(),
+                            "bedtime": b_time.strip(),
+                            "breakfast_time": bf_time.strip(),
+                            "lunch_time": lu_time.strip(),
+                            "dinner_time": dn_time.strip(),
+                            "timezone": tz,
+                        })
+                        st.session_state.patient_dirty = True
+                        st.session_state.force_regenerate_schedule = True
+                        st.session_state.pop("_proposed_sched_sig", None)
+                        flash_feedback("Routine anchors saved! Schedule will align with your updated meal and sleep times.", icon="⏱️", scope_key="pi_routine")
+                        fragment_rerun()
 
-    st.markdown("<div style='margin-top: 1.5rem;'></div>", unsafe_allow_html=True)
-
-    # -------------------------------------------------------------------------
-    # 5. FOOD & LIFESTYLE INFORMATION
-    # -------------------------------------------------------------------------
-    st.markdown(f"### 🥗 5. Food & Lifestyle Information ({len(st.session_state.food_list_state)} logged)")
-    ls_c1, ls_c2, ls_c3 = st.columns(3)
-    with ls_c1:
-        alc_opts = ["Unknown", "None", "Occasional", "Regular", "Heavy"]
-        alc_val = (patient or {}).get("alcohol_use", "Unknown")
-        alcohol_use = st.selectbox("Alcohol Consumption", options=alc_opts, index=alc_opts.index(alc_val) if alc_val in alc_opts else 0)
-    with ls_c2:
-        smk_opts = ["Unknown", "Never", "Former", "Current"]
-        smk_val = (patient or {}).get("smoking_status", "Unknown")
-        smoking_status = st.selectbox("Smoking Status", options=smk_opts, index=smk_opts.index(smk_val) if smk_val in smk_opts else 0)
-    with ls_c3:
-        supplements = st.text_input("Dietary Supplements (optional)", value=(patient or {}).get("supplements") or "", placeholder="e.g. St. John's Wort, Fish Oil, Vitamin D")
-
-    for idx, food in enumerate(st.session_state.food_list_state):
-        with st.expander(f"Dietary Item #{idx + 1}: {food.get('food_name', 'Item')}", expanded=True):
-            fc1, fc2, fc3 = st.columns(3)
-            with fc1:
-                food["food_name"] = st.text_input("Food / Drink Name", value=food.get("food_name", ""), key=f"f_name_{idx}")
-                cat_idx = FOOD_CATEGORIES.index(food.get("category", "General Food")) if food.get("category") in FOOD_CATEGORIES else 0
-                food["category"] = st.selectbox("Category", options=FOOD_CATEGORIES, index=cat_idx, key=f"f_cat_{idx}")
-            with fc2:
-                food["quantity"] = st.text_input("Quantity / Portion", value=food.get("quantity", ""), key=f"f_qty_{idx}")
-                food["time_consumed"] = st.selectbox("Time Consumed", options=["Breakfast", "Lunch", "Dinner", "Evening Snack", "Throughout Day"], key=f"f_time_{idx}")
-            with fc3:
-                rel_opts = ["Before Medicine", "With Medicine", "After Medicine"]
-                r_idx = rel_opts.index(food.get("relationship_to_med", "With Medicine")) if food.get("relationship_to_med") in rel_opts else 1
-                food["relationship_to_med"] = st.selectbox("Relationship to Medicine", options=rel_opts, index=r_idx, key=f"f_rel_{idx}")
-                if st.button(f"🗑️ Remove Item #{idx + 1}", key=f"del_food_btn_{idx}"):
-                    st.session_state.food_list_state.pop(idx)
-                    st.rerun()
-
-    if st.button("➕ Add Food / Drink Item", key="add_food_row_btn"):
-        st.session_state.food_list_state.append({
-            "food_name": "",
-            "category": "General Food",
-            "quantity": "",
-            "time_consumed": "Lunch",
-            "relationship_to_med": "With Medicine",
-        })
-        st.rerun()
+        if hasattr(st, "fragment"):
+            st.fragment(_routine_anchors_body)()
+        else:
+            _routine_anchors_body()
 
     st.markdown("<div style='margin-top: 1.5rem;'></div>", unsafe_allow_html=True)
 
     # -------------------------------------------------------------------------
-    # 6. SYMPTOMS (Detailed Clinical Intake)
+    # 5. FOOD & LIFESTYLE INFORMATION (Fast Partial Fragment)
     # -------------------------------------------------------------------------
-    st.markdown("### 🩺 6. Symptoms & Progression")
-    st.caption("Select any symptoms experienced and provide severity, duration, onset, and progression.")
+    def _food_lifestyle_body():
+        consume_feedback(scope_key="pi_food", inline=True, toast=True)
+        st.markdown(f"### 🥗 5. Food & Lifestyle Information ({len(st.session_state.food_list_state)} logged)")
+        ls_c1, ls_c2, ls_c3 = st.columns(3)
+        with ls_c1:
+            alc_opts = ["Unknown", "None", "Occasional", "Regular", "Heavy"]
+            alc_val = (patient or {}).get("alcohol_use", "Unknown")
+            alcohol_use = st.selectbox("Alcohol Consumption", options=alc_opts, index=alc_opts.index(alc_val) if alc_val in alc_opts else 0)
+        with ls_c2:
+            smk_opts = ["Unknown", "Never", "Former", "Current"]
+            smk_val = (patient or {}).get("smoking_status", "Unknown")
+            smoking_status = st.selectbox("Smoking Status", options=smk_opts, index=smk_opts.index(smk_val) if smk_val in smk_opts else 0)
+        with ls_c3:
+            supplements = st.text_input("Dietary Supplements (optional)", value=(patient or {}).get("supplements") or "", placeholder="e.g. St. John's Wort, Fish Oil, Vitamin D")
+        st.session_state["_pi_lifestyle"] = (alcohol_use, smoking_status, supplements)
 
-    sym_map = {s["symptom_name"]: s for s in existing_symptoms}
-    selected_symptoms = []
+        for idx, food in enumerate(st.session_state.food_list_state):
+            with st.expander(f"Dietary Item #{idx + 1}: {food.get('food_name', 'Item')}", expanded=True):
+                fc1, fc2, fc3 = st.columns(3)
+                with fc1:
+                    food["food_name"] = st.text_input("Food / Drink Name", value=food.get("food_name", ""), key=f"f_name_{idx}")
+                    cat_idx = FOOD_CATEGORIES.index(food.get("category", "General Food")) if food.get("category") in FOOD_CATEGORIES else 0
+                    food["category"] = st.selectbox("Category", options=FOOD_CATEGORIES, index=cat_idx, key=f"f_cat_{idx}")
+                with fc2:
+                    food["quantity"] = st.text_input("Quantity / Portion", value=food.get("quantity", ""), key=f"f_qty_{idx}")
+                    food["time_consumed"] = st.selectbox("Time Consumed", options=["Breakfast", "Lunch", "Dinner", "Evening Snack", "Throughout Day"], key=f"f_time_{idx}")
+                with fc3:
+                    rel_opts = ["Before Medicine", "With Medicine", "After Medicine"]
+                    r_idx = rel_opts.index(food.get("relationship_to_med", "With Medicine")) if food.get("relationship_to_med") in rel_opts else 1
+                    food["relationship_to_med"] = st.selectbox("Relationship to Medicine", options=rel_opts, index=r_idx, key=f"f_rel_{idx}")
+                    if st.button(f"🗑️ Remove Item #{idx + 1}", key=f"del_food_btn_{idx}"):
+                        st.session_state.food_list_state.pop(idx)
+                        flash_feedback(f"Removed dietary item #{idx + 1}.", level="info", icon="🗑️", scope_key="pi_food")
+                        fragment_rerun()
 
-    s_cols = st.columns(3)
-    for idx, sym in enumerate(SYSTEM_SYMPTOMS):
-        with s_cols[idx % 3]:
-            existing_s = sym_map.get(sym, {})
-            is_checked = sym in sym_map
-            if st.checkbox(sym, value=is_checked, key=f"sym_chk_{idx}"):
-                default_sev = existing_s.get("severity", "Mild")
-                sev_idx = ["Mild", "Moderate", "Severe"].index(default_sev) if default_sev in ["Mild", "Moderate", "Severe"] else 0
-                sev = st.selectbox(f"Severity ({sym})", options=["Mild", "Moderate", "Severe"], index=sev_idx, key=f"sym_sev_{idx}")
-                dur = st.text_input(f"Duration ({sym})", value=existing_s.get("duration") or "", placeholder="e.g. 2 days", key=f"sym_dur_{idx}")
-                onset = st.text_input(f"Onset ({sym})", value=existing_s.get("onset") or "", placeholder="e.g. Gradual / Sudden", key=f"sym_onset_{idx}")
-                prog_opts = ["Unknown", "Stable", "Improving", "Worsening", "Worsening rapidly"]
-                p_val = existing_s.get("progression") or "Unknown"
-                prog = st.selectbox(f"Progression ({sym})", options=prog_opts, index=prog_opts.index(p_val) if p_val in prog_opts else 0, key=f"sym_prog_{idx}")
-                selected_symptoms.append({
-                    "symptom_name": sym,
-                    "severity": sev,
-                    "duration": dur,
-                    "onset": onset,
-                    "progression": prog,
-                    "time_started": onset or "Recent",
-                })
+        if st.button("➕ Add Food / Drink Item", key="add_food_row_btn"):
+            st.session_state.food_list_state.append({
+                "food_name": "",
+                "category": "General Food",
+                "quantity": "",
+                "time_consumed": "Lunch",
+                "relationship_to_med": "With Medicine",
+            })
+            fragment_rerun()
+
+    if hasattr(st, "fragment"):
+        st.fragment(_food_lifestyle_body)()
+    else:
+        _food_lifestyle_body()
+
+    st.markdown("<div style='margin-top: 1.5rem;'></div>", unsafe_allow_html=True)
+
+    # -------------------------------------------------------------------------
+    # 6. SYMPTOMS (Detailed Clinical Intake — Fast Partial Fragment)
+    # -------------------------------------------------------------------------
+    def _symptoms_body():
+        st.markdown("### 🩺 6. Symptoms & Progression")
+        st.caption("Select any symptoms experienced and provide severity, duration, onset, and progression.")
+
+        sym_map = {s["symptom_name"]: s for s in existing_symptoms}
+        selected_symptoms = []
+
+        s_cols = st.columns(3)
+        for idx, sym in enumerate(SYSTEM_SYMPTOMS):
+            with s_cols[idx % 3]:
+                existing_s = sym_map.get(sym, {})
+                is_checked = sym in sym_map
+                if st.checkbox(sym, value=is_checked, key=f"sym_chk_{idx}"):
+                    default_sev = existing_s.get("severity", "Mild")
+                    sev_idx = ["Mild", "Moderate", "Severe"].index(default_sev) if default_sev in ["Mild", "Moderate", "Severe"] else 0
+                    sev = st.selectbox(f"Severity ({sym})", options=["Mild", "Moderate", "Severe"], index=sev_idx, key=f"sym_sev_{idx}")
+                    dur = st.text_input(f"Duration ({sym})", value=existing_s.get("duration") or "", placeholder="e.g. 2 days", key=f"sym_dur_{idx}")
+                    onset = st.text_input(f"Onset ({sym})", value=existing_s.get("onset") or "", placeholder="e.g. Gradual / Sudden", key=f"sym_onset_{idx}")
+                    prog_opts = ["Unknown", "Stable", "Improving", "Worsening", "Worsening rapidly"]
+                    p_val = existing_s.get("progression") or "Unknown"
+                    prog = st.selectbox(f"Progression ({sym})", options=prog_opts, index=prog_opts.index(p_val) if p_val in prog_opts else 0, key=f"sym_prog_{idx}")
+                    selected_symptoms.append({
+                        "symptom_name": sym,
+                        "severity": sev,
+                        "duration": dur,
+                        "onset": onset,
+                        "progression": prog,
+                        "time_started": onset or "Recent",
+                    })
+        st.session_state["_pi_symptoms"] = selected_symptoms
+
+    if hasattr(st, "fragment"):
+        st.fragment(_symptoms_body)()
+    else:
+        _symptoms_body()
 
     st.markdown("<div style='margin-top: 2rem;'></div>", unsafe_allow_html=True)
 
@@ -600,6 +652,14 @@ def render_patient_info():
 
             cleaned_meds = [m for m in st.session_state.med_list_state if m.get("medicine_name", "").strip()]
             cleaned_foods = [f for f in st.session_state.food_list_state if f.get("food_name", "").strip()]
+            frag_conds = st.session_state.get("_pi_conditions", [])
+            frag_kid, frag_liv, frag_preg, frag_lab = st.session_state.get(
+                "_pi_organs", ("Unknown", "Unknown", "Not applicable", "")
+            )
+            frag_alc, frag_smk, frag_sup = st.session_state.get(
+                "_pi_lifestyle", ("Unknown", "Unknown", "")
+            )
+            frag_syms = st.session_state.get("_pi_symptoms", [])
 
             patient_info = {
                 "name": p_name.strip(),
@@ -608,23 +668,23 @@ def render_patient_info():
                 "weight": float(p_weight),
                 "height": float(p_height),
                 "blood_group": p_blood,
-                "kidney_condition": kidney_cond,
-                "liver_condition": liver_cond,
-                "pregnancy_status": preg_status,
-                "lab_notes": lab_notes.strip(),
-                "alcohol_use": alcohol_use,
-                "smoking_status": smoking_status,
-                "supplements": supplements.strip(),
+                "kidney_condition": frag_kid,
+                "liver_condition": frag_liv,
+                "pregnancy_status": frag_preg,
+                "lab_notes": frag_lab.strip(),
+                "alcohol_use": frag_alc,
+                "smoking_status": frag_smk,
+                "supplements": frag_sup.strip(),
             }
 
             save_complete_patient_data(
                 user_id=user_id,
                 patient_info=patient_info,
-                conditions=selected_conditions,
+                conditions=frag_conds,
                 allergies=allergies_payload,
                 medications=cleaned_meds,
                 foods=cleaned_foods,
-                symptoms=selected_symptoms,
+                symptoms=frag_syms,
             )
 
             # Refresh bundle and mark session assessments as needing reassessment
@@ -633,9 +693,11 @@ def render_patient_info():
             st.session_state.patient_dirty = False
             st.session_state.last_interaction_data = None
             st.session_state.last_clinical_assessment = None
+            st.session_state.last_assessment_input_sig = None
+            st.session_state.pop("_proposed_sched_sig", None)
             st.session_state.risk_analyzed = False
 
-            st.success("Information saved. Previous assessments marked outdated for fresh analysis.")
+            flash_feedback("Patient details & medications saved! Running fresh risk check...", icon="✅", scope_key="global")
             st.session_state.process_step = 2
             st.session_state.current_page = "process"
             st.rerun()

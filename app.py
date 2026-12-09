@@ -5,6 +5,8 @@ Main Application Router and Layout Controller
 """
 
 import os
+import sys
+import threading
 import streamlit as st
 import streamlit.components.v1 as components
 from dotenv import load_dotenv
@@ -42,10 +44,33 @@ if css_content:
 from database.database import init_db
 from services.reminder_service import reminder_service
 
+def _prewarm_heavy_runtime():
+    """Silently warms clinical KB indices, ML model artifacts, and scheduling engine in the background."""
+    try:
+        from services.clinical_knowledge_service import clinical_knowledge_service
+        clinical_knowledge_service.ensure_ready()
+        clinical_knowledge_service.get_dataset_metadata()
+    except Exception:
+        pass
+    try:
+        from models.predict import risk_predictor
+        risk_predictor._ensure_loaded()
+    except Exception:
+        pass
+    try:
+        from services.scheduling_engine import scheduling_engine  # noqa: F401
+        from services.medicine_service import medicine_service  # noqa: F401
+    except Exception:
+        pass
+
+
 @st.cache_resource(show_spinner=False)
 def ensure_core_services_ready():
     init_db()
     reminder_service.start_background_worker()
+    if "unittest" not in sys.modules and not os.environ.get("PYTEST_CURRENT_TEST"):
+        t = threading.Thread(target=_prewarm_heavy_runtime, name="DoseWeavePrewarm", daemon=True)
+        t.start()
     return True
 
 ensure_core_services_ready()
@@ -111,37 +136,39 @@ def main():
             pass
 
     # Forward Supabase URL hash fragments (#access_token=...&type=recovery or #error=...)
-    # to query params on any landing route so password recovery links always work,
-    # and ensure the initiating browser holds a SameSite=Lax OAuth binding cookie.
+    # to query params on public landing/auth routes and ensure OAuth binding cookie exists.
+    # Skipped once cookie is present on authenticated workflow pages to eliminate per-click iframe overhead.
     _pending_bid = st.session_state.setdefault("_dw_oauth_bid_pending", _secrets.token_urlsafe(24))
-    _set_cookie_js = ""
-    if not _cookie_bid:
-        _safe_bid = _pending_bid.replace("'", "").replace('"', "").replace(";", "")
-        _set_cookie_js = (
-            f"try {{ (window.top || window).document.cookie = 'dw_oauth_bid={_safe_bid}; path=/; SameSite=Lax; max-age=86400'; }} catch (e) {{}}"
-        )
+    _cur_pg_for_js = st.session_state.get("current_page", "home")
+    if not _cookie_bid or _cur_pg_for_js in ("home", "login", "signup"):
+        _set_cookie_js = ""
+        if not _cookie_bid:
+            _safe_bid = _pending_bid.replace("'", "").replace('"', "").replace(";", "")
+            _set_cookie_js = (
+                f"try {{ (window.top || window).document.cookie = 'dw_oauth_bid={_safe_bid}; path=/; SameSite=Lax; max-age=86400'; }} catch (e) {{}}"
+            )
 
-    components.html(
-        f"""
-        <script>
-        (function() {{
-            {_set_cookie_js}
-            try {{
-                var win = window.top || window.parent || window;
-                var h = win.location.hash || "";
-                if (h && (h.indexOf("access_token=") !== -1 || h.indexOf("error=") !== -1 || h.indexOf("type=recovery") !== -1 || h.indexOf("token_hash=") !== -1)) {{
-                    var params = new URLSearchParams(h.substring(1));
-                    var qs = new URLSearchParams(win.location.search);
-                    params.forEach(function(v, k) {{ qs.set(k, v); }});
-                    var target = win.location.pathname + "?" + qs.toString();
-                    win.location.replace(target);
-                }}
-            }} catch (e) {{}}
-        }})();
-        </script>
-        """,
-        height=0,
-    )
+        components.html(
+            f"""
+            <script>
+            (function() {{
+                {_set_cookie_js}
+                try {{
+                    var win = window.top || window.parent || window;
+                    var h = win.location.hash || "";
+                    if (h && (h.indexOf("access_token=") !== -1 || h.indexOf("error=") !== -1 || h.indexOf("type=recovery") !== -1 || h.indexOf("token_hash=") !== -1)) {{
+                        var params = new URLSearchParams(h.substring(1));
+                        var qs = new URLSearchParams(win.location.search);
+                        params.forEach(function(v, k) {{ qs.set(k, v); }});
+                        var target = win.location.pathname + "?" + qs.toString();
+                        win.location.replace(target);
+                    }}
+                }} catch (e) {{}}
+            }})();
+            </script>
+            """,
+            height=0,
+        )
 
     # Query param routing support (e.g., ?page=admin) and Supabase OAuth / Recovery callbacks
     query_params = st.query_params
@@ -318,6 +345,10 @@ def main():
     }
 
     renderer = PAGE_ROUTING.get(current_page, render_landing_page)
+
+    # Deliver any pending global toast notifications right after navigation reruns
+    from utils.ui_feedback import consume_feedback
+    consume_feedback(scope_key="global", inline=False, toast=True)
 
     try:
         renderer()

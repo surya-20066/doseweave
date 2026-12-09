@@ -1159,6 +1159,19 @@ div[class*="st-key-topnav_admin_auth"] button:hover {
   transform: translateY(-1px) !important;
 }
 
+/* 10. Crisp Rerun Transitions & Snappy Interactive Polish */
+[data-stale="true"] {
+  opacity: 0.88 !important;
+  transition: opacity 0.08s ease-out !important;
+}
+
+div[data-testid="stToast"] {
+  border: 1px solid #BFDBFE !important;
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.14) !important;
+  border-radius: 12px !important;
+}
+
+
 
 
 
