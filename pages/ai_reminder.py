@@ -12,6 +12,7 @@ Features:
 
 import streamlit as st
 import datetime
+import pandas as pd
 from database.database import (
     get_patient_by_user, get_patient_medications, get_patient_foods,
     get_patient_symptoms, get_assessment_history, get_patient_bundle,
