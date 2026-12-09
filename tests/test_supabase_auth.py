@@ -50,7 +50,7 @@ class TestSupabaseAuth(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn("provider=google", url)
         self.assertIn("code_challenge=", url)
-        self.assertIn("code_challenge_method=s256", url)
+        self.assertIn("code_challenge_method=S256", url)
         self.assertIn("oauth_state%3D", url)
 
         # State can only be consumed once
@@ -406,10 +406,31 @@ class TestSupabaseAuth(unittest.TestCase):
 
     def test_11_browser_bound_pkce_state_security(self):
         import urllib.parse
-        from database.database import get_db_connection
+        from database.database import consume_latest_pkce_state_for_browser, get_db_connection
 
-        # 1. Generate browser-bound signed OAuth URL on localhost
-        ok, auth_url = self.svc.build_google_oauth_url(allow_signup=True, browser_token="browser_cookie_A")
+        # 1. With browser_token set, redirect_to uses clean root URL (no ?oauth_state stripped by Supabase)
+        ok_b, auth_url_b = self.svc.build_google_oauth_url(allow_signup=True, browser_token="browser_cookie_A")
+        self.assertTrue(ok_b)
+        redir_b = urllib.parse.parse_qs(urllib.parse.urlparse(auth_url_b).query)["redirect_to"][0]
+        self.assertEqual(redir_b, "http://localhost:8501")
+        ch_1 = urllib.parse.parse_qs(urllib.parse.urlparse(auth_url_b).query)["code_challenge"][0]
+
+        # Switching to Login tab in same browser keeps the EXACT SAME code_challenge/code_verifier (prevents PKCE mismatch)
+        ok_b2, auth_url_b2 = self.svc.build_google_oauth_url(allow_signup=False, browser_token="browser_cookie_A")
+        self.assertTrue(ok_b2)
+        ch_2 = urllib.parse.parse_qs(urllib.parse.urlparse(auth_url_b2).query)["code_challenge"][0]
+        self.assertEqual(ch_1, ch_2)
+
+        # Wrong browser cannot consume; matching browser succeeds once with latest flow ('google_login')
+        self.assertIsNone(consume_latest_pkce_state_for_browser("attacker_browser_B"))
+        got_fb = consume_latest_pkce_state_for_browser("browser_cookie_A")
+        self.assertIsNotNone(got_fb)
+        self.assertEqual(got_fb[2], "google_login")
+        # Replay rejected after consumption
+        self.assertIsNone(consume_latest_pkce_state_for_browser("browser_cookie_A"))
+
+        # 2. Without browser cookie, signed ?oauth_state= fallback protects the flow
+        ok, auth_url = self.svc.build_google_oauth_url(allow_signup=True, browser_token="")
         self.assertTrue(ok)
         parsed = urllib.parse.urlparse(auth_url)
         redir = urllib.parse.parse_qs(parsed.query)["redirect_to"][0]
@@ -417,29 +438,25 @@ class TestSupabaseAuth(unittest.TestCase):
         state = urllib.parse.parse_qs(urllib.parse.urlparse(redir).query)["oauth_state"][0]
         self.assertIn(".", state)
 
-        # 2. Tampered HMAC signature rejected
+        # Tampered HMAC signature rejected
         tampered = state.rsplit(".", 1)[0] + ".tamperedsig00000000000000"
-        self.assertIsNone(consume_pkce_state(tampered, browser_token="browser_cookie_A"))
+        self.assertIsNone(consume_pkce_state(tampered))
 
-        # 3. Wrong / missing browser cookie rejected WITHOUT destroying valid state
-        self.assertIsNone(consume_pkce_state(state, browser_token=""))
-        self.assertIsNone(consume_pkce_state(state, browser_token="attacker_browser_B"))
-
-        # 4. Matching browser cookie succeeds (once) and replay is rejected
-        got = consume_pkce_state(state, browser_token="browser_cookie_A")
+        # Valid signed state succeeds once and replay is rejected
+        got = consume_pkce_state(state)
         self.assertIsNotNone(got)
         self.assertEqual(got[1], "google_signup")
-        self.assertIsNone(consume_pkce_state(state, browser_token="browser_cookie_A"))
+        self.assertIsNone(consume_pkce_state(state))
 
-        # 5. Expired state rejected
-        ok2, auth_url2 = self.svc.build_google_oauth_url(allow_signup=False, browser_token="browser_cookie_A")
+        # 3. Expired state rejected
+        ok2, auth_url2 = self.svc.build_google_oauth_url(allow_signup=False, browser_token="")
         self.assertTrue(ok2)
         state2 = urllib.parse.parse_qs(urllib.parse.urlparse(urllib.parse.parse_qs(urllib.parse.urlparse(auth_url2).query)["redirect_to"][0]).query)["oauth_state"][0]
         conn = get_db_connection()
         conn.execute("UPDATE oauth_pkce_states SET created_at = ? WHERE state = ?", (time.time() - 3600.0, state2))
         conn.commit()
         conn.close()
-        self.assertIsNone(consume_pkce_state(state2, max_age_seconds=1800, browser_token="browser_cookie_A"))
+        self.assertIsNone(consume_pkce_state(state2, max_age_seconds=1800))
 
     def test_12_streamlit_apptest_new_session_and_replay(self):
         import urllib.parse
@@ -510,6 +527,40 @@ class TestSupabaseAuth(unittest.TestCase):
         # Replaying stripped callback with same browser cookie is rejected
         fb_replay = self.svc.complete_google_oauth_login("pkce_code_stripped", oauth_state="", browser_token="browser_bid_stripped_test")
         self.assertFalse(fb_replay["ok"])
+
+    def test_13_protected_routes_deep_link_and_post_login_redirect(self):
+        from streamlit.testing.v1 import AppTest
+        from services.admin_service import admin_service
+
+        # 1. Unauthenticated access to protected deep-link (?page=dashboard) blocked -> redirects to login
+        at = AppTest.from_file("app.py", default_timeout=20)
+        at.query_params["page"] = "dashboard"
+        at.run()
+        self.assertIsNone(at.session_state["user"])
+        self.assertEqual(at.session_state["current_page"], "login")
+        self.assertEqual(at.session_state["_post_login_page"], "dashboard")
+
+        # 2. Authenticated active user accessing ?page=profile succeeds
+        ts = int(time.time() * 1000)
+        ok, _, uid = create_user("Route User", f"route_{ts}@example.com", "Pass1234")
+        self.assertTrue(ok)
+        at_auth = AppTest.from_file("app.py", default_timeout=20)
+        at_auth.session_state["user"] = {"user_id": uid, "full_name": "Route User", "email": f"route_{ts}@example.com", "role": "patient", "status": "active"}
+        at_auth.session_state["user_id"] = uid
+        at_auth.query_params["page"] = "profile"
+        at_auth.run()
+        self.assertEqual(at_auth.session_state["current_page"], "profile")
+        self.assertIsNotNone(at_auth.session_state["user"])
+
+        # 3. Suspended user attempting to load protected route is stripped & blocked
+        admin_service.set_user_account_status(uid, "suspended", admin_user_id=1, reason="Suspended route check")
+        at_susp = AppTest.from_file("app.py", default_timeout=20)
+        at_susp.session_state["user"] = {"user_id": uid, "full_name": "Route User", "email": f"route_{ts}@example.com", "role": "patient", "status": "active"}
+        at_susp.session_state["user_id"] = uid
+        at_susp.session_state["current_page"] = "dashboard"
+        at_susp.run()
+        self.assertIsNone(at_susp.session_state["user"])
+        self.assertEqual(at_susp.session_state["current_page"], "login")
 
 
 if __name__ == "__main__":

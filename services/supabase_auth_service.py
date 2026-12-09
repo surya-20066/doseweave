@@ -26,6 +26,7 @@ from database.database import (
     consume_latest_pkce_state_for_browser,
     consume_pkce_state,
     create_user,
+    get_active_pkce_verifier_for_browser,
     get_db_connection,
     link_or_create_supabase_user,
     store_pkce_state,
@@ -141,7 +142,10 @@ class SupabaseAuthService:
         flow = "google_signup" if allow_signup else "google_login"
         nonce = secrets.token_urlsafe(24)
         state = self._sign_oauth_state(nonce, flow)
-        code_verifier = secrets.token_urlsafe(48)
+
+        effective_bid = browser_token or fallback_browser_token
+        existing_verifier = get_active_pkce_verifier_for_browser(effective_bid) if effective_bid else None
+        code_verifier = existing_verifier or secrets.token_urlsafe(48)
         digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
         code_challenge = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
 
@@ -152,12 +156,17 @@ class SupabaseAuthService:
             browser_token=browser_token,
             fallback_browser_token=fallback_browser_token,
         )
-        redirect_to = f"{redirect_base}/?oauth_state={urllib.parse.quote(state, safe='')}"
+        # Use clean redirect_base when browser cookie binding is active so Supabase never rejects
+        # ?oauth_state= query params and redirects cleanly back to localhost:8501 or doseweave.onrender.com.
+        if effective_bid:
+            redirect_to = redirect_base
+        else:
+            redirect_to = f"{redirect_base}/?oauth_state={urllib.parse.quote(state, safe='')}"
         params = urllib.parse.urlencode({
             "provider": "google",
             "redirect_to": redirect_to,
             "code_challenge": code_challenge,
-            "code_challenge_method": "s256",
+            "code_challenge_method": "S256",
         })
         return True, f"{url}/auth/v1/authorize?{params}"
 

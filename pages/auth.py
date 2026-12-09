@@ -26,10 +26,14 @@ def _render_google_oauth_button(label: str = "Continue with Google", allow_signu
     if (
         isinstance(cached, dict)
         and cached.get("ok")
-        and (now_ts - float(cached.get("ts", 0))) < 120.0
+        and (now_ts - float(cached.get("ts", 0))) < 1500.0
         and cached.get("bid", "") == cookie_bid
     ):
         ok, oauth_url_or_msg = True, cached["url"]
+        eff_bid = cookie_bid or fallback_bid
+        if eff_bid:
+            from database.database import touch_active_pkce_flow_for_browser
+            touch_active_pkce_flow_for_browser(eff_bid, flow)
     else:
         ok, oauth_url_or_msg = supabase_auth_service.build_google_oauth_url(
             allow_signup=allow_signup,
@@ -147,8 +151,10 @@ def render_auth_page():
                         st.session_state.user_id = user["user_id"]
                         st.session_state.supabase_access_token = res.get("access_token", "")
                         st.session_state.supabase_refresh_token = res.get("refresh_token", "")
-                        st.session_state.current_page = "process"
-                        st.session_state.process_step = 1
+                        next_page = st.session_state.pop("_post_login_page", None) or "process"
+                        st.session_state.current_page = next_page
+                        if next_page == "process":
+                            st.session_state.process_step = 1
                         st.success(f"Welcome back, {user['full_name']}!")
                         st.rerun()
                     else:
@@ -210,8 +216,10 @@ def render_auth_page():
                                     st.session_state.user_id = user["user_id"]
                                     st.session_state.supabase_access_token = res.get("access_token", "")
                                     st.session_state.supabase_refresh_token = res.get("refresh_token", "")
-                                    st.session_state.current_page = "process"
-                                    st.session_state.process_step = 1
+                                    next_page = st.session_state.pop("_post_login_page", None) or "process"
+                                    st.session_state.current_page = next_page
+                                    if next_page == "process":
+                                        st.session_state.process_step = 1
                                     st.success("Account created successfully!")
                                     st.rerun()
                             else:

@@ -611,6 +611,63 @@ def change_user_password(user_id: int, current_password: str, new_password: str)
         conn.close()
 
 
+def get_active_pkce_verifier_for_browser(
+    browser_token: str,
+    max_age_seconds: int = 1800,
+) -> Optional[str]:
+    """
+    Returns the browser's currently active, unconsumed, unexpired PKCE code_verifier
+    so switching tabs or opening multiple login tabs within the same browser cannot
+    overwrite the code_verifier and cause a PKCE challenge mismatch.
+    """
+    import time
+    if not browser_token:
+        return None
+    target_hash = hashlib.sha256(browser_token.encode("utf-8")).hexdigest()
+    cutoff = time.time() - max_age_seconds
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT code_verifier FROM oauth_pkce_states
+            WHERE fallback_bid_hash = ? AND used_at IS NULL AND created_at >= ?
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            (target_hash, cutoff),
+        )
+        row = cur.fetchone()
+        return row["code_verifier"] if row else None
+    finally:
+        conn.close()
+
+
+def touch_active_pkce_flow_for_browser(browser_token: str, flow: str) -> None:
+    """Marks the active unused PKCE state for this browser with the currently viewed tab flow."""
+    import time
+    if not browser_token or not flow:
+        return
+    target_hash = hashlib.sha256(browser_token.encode("utf-8")).hexdigest()
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            UPDATE oauth_pkce_states
+            SET flow = ?, created_at = ?
+            WHERE state = (
+                SELECT state FROM oauth_pkce_states
+                WHERE fallback_bid_hash = ? AND used_at IS NULL
+                ORDER BY created_at DESC LIMIT 1
+            )
+            """,
+            (flow, time.time(), target_hash),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def store_pkce_state(
     state: str,
     code_verifier: str,
@@ -646,8 +703,8 @@ def consume_latest_pkce_state_for_browser(
     max_age_seconds: int = 1800,
 ) -> Optional[Tuple[str, str, str]]:
     """
-    Fallback when Supabase strips ?oauth_state from redirect_to: retrieves the latest
-    unused, unexpired PKCE state matching the initiating browser's SameSite cookie.
+    Retrieves the latest unused, unexpired PKCE state matching the initiating browser's
+    SameSite cookie and invalidates all active states for that browser (strict single-use).
     Returns (state, code_verifier, flow) or None.
     """
     import time
@@ -671,13 +728,16 @@ def consume_latest_pkce_state_for_browser(
         if not row:
             return None
         if (now - float(row["created_at"])) > max_age_seconds:
-            cur.execute("UPDATE oauth_pkce_states SET used_at = ? WHERE state = ? AND used_at IS NULL", (now, row["state"]))
+            cur.execute("UPDATE oauth_pkce_states SET used_at = ? WHERE fallback_bid_hash = ? AND used_at IS NULL", (now, target_hash))
             conn.commit()
             return None
         cur.execute("UPDATE oauth_pkce_states SET used_at = ? WHERE state = ? AND used_at IS NULL", (now, row["state"]))
-        conn.commit()
         if cur.rowcount != 1:
+            conn.commit()
             return None
+        # Invalidate any sibling unconsumed states for this browser so code_verifier rotates after login
+        cur.execute("UPDATE oauth_pkce_states SET used_at = ? WHERE fallback_bid_hash = ? AND used_at IS NULL", (now, target_hash))
+        conn.commit()
         return row["state"], row["code_verifier"], row["flow"]
     finally:
         conn.close()
@@ -722,9 +782,12 @@ def consume_pkce_state(
                 return None
 
         cur.execute("UPDATE oauth_pkce_states SET used_at = ? WHERE state = ? AND used_at IS NULL", (now, state))
-        conn.commit()
         if cur.rowcount != 1:
+            conn.commit()
             return None
+        if expected_browser_hash:
+            cur.execute("UPDATE oauth_pkce_states SET used_at = ? WHERE fallback_bid_hash = ? AND used_at IS NULL", (now, expected_browser_hash))
+        conn.commit()
         return row["code_verifier"], row["flow"]
     finally:
         conn.close()

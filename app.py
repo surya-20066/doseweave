@@ -188,8 +188,10 @@ def main():
             st.session_state.user_id = u["user_id"]
             st.session_state.supabase_access_token = res.get("access_token", "")
             st.session_state.supabase_refresh_token = res.get("refresh_token", "")
-            st.session_state.current_page = "process"
-            st.session_state.process_step = 1
+            next_page = st.session_state.pop("_post_login_page", None) or "process"
+            st.session_state.current_page = next_page
+            if next_page == "process":
+                st.session_state.process_step = 1
         else:
             st.session_state.auth_callback_error = res.get("error", "Google authentication failed.")
             st.session_state.auth_callback_error_code = res.get("error_code", "")
@@ -245,8 +247,10 @@ def main():
             st.session_state.user_id = u["user_id"]
             st.session_state.supabase_access_token = res.get("access_token", "")
             st.session_state.supabase_refresh_token = res.get("refresh_token", "")
-            st.session_state.current_page = "process"
-            st.session_state.process_step = 1
+            next_page = st.session_state.pop("_post_login_page", None) or "process"
+            st.session_state.current_page = next_page
+            if next_page == "process":
+                st.session_state.process_step = 1
         else:
             st.session_state.auth_callback_error = res.get("error", "Invalid or expired OAuth state. Please try signing in again.")
             st.session_state.auth_callback_error_code = res.get("error_code", "")
@@ -254,10 +258,21 @@ def main():
             st.session_state.current_page = "login"
         st.rerun()
 
+    PROTECTED_PAGES = {"process", "dashboard", "patient_info", "risk_prediction", "ai_reminder", "ai_analysis", "nearby_hospitals", "profile", "notifications"}
+    PUBLIC_PAGES = {"home", "login", "signup"}
+
     if "page" in query_params:
-        qp = query_params["page"].lower()
+        qp = str(query_params["page"]).strip().lower()
+        st.query_params.pop("page", None)
         if qp == "admin" and st.session_state.current_page != "admin":
             st.session_state.current_page = "admin"
+        elif qp == "signup":
+            st.session_state.auth_tab = "Sign Up"
+            st.session_state.current_page = "login"
+        elif qp in PUBLIC_PAGES or qp in PROTECTED_PAGES:
+            if qp == "login":
+                st.session_state.auth_tab = "Login"
+            st.session_state.current_page = qp
 
     current_page = st.session_state.get("current_page", "home")
 
@@ -269,13 +284,13 @@ def main():
 
     # Strict authorization rules for Patient Portal:
     # Before login: only 'home' and 'login' allowed.
-    # If visitor tries to access protected patient features, redirect to login.
-    PROTECTED_PAGES = {"process", "dashboard", "patient_info", "risk_prediction", "ai_reminder", "ai_analysis", "nearby_hospitals", "profile", "notifications"}
+    # If visitor tries to access protected patient features, redirect to login and preserve intended destination.
     if current_page in PROTECTED_PAGES:
         from database.database import validate_active_user_session
         sess_user = st.session_state.get("user")
         verified_sess = validate_active_user_session(sess_user.get("user_id") if isinstance(sess_user, dict) else None)
         if not verified_sess:
+            st.session_state._post_login_page = current_page
             st.session_state.user = None
             st.session_state.pop("user_id", None)
             st.session_state.current_page = "login"
