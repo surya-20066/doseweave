@@ -323,6 +323,7 @@ def _run_migrations(conn):
     cursor.execute("PRAGMA table_info(reminder_notifications)")
     rn_cols = [row["name"] for row in cursor.fetchall()]
     for col_name, col_def in [
+        ("custom_reminder_id", "INTEGER"),
         ("schedule_id", "INTEGER"),
         ("schedule_version", "INTEGER DEFAULT 1"),
         ("event_type", "TEXT DEFAULT 'dose_due'"),
@@ -346,6 +347,11 @@ def _run_migrations(conn):
     ]:
         if col_name not in pkce_cols:
             cursor.execute(f"ALTER TABLE oauth_pkce_states ADD COLUMN {col_name} {col_def}")
+
+    cursor.execute("PRAGMA table_info(custom_reminders)")
+    cr_cols = [row["name"] for row in cursor.fetchall()]
+    if "include_message_in_email" not in cr_cols:
+        cursor.execute("ALTER TABLE custom_reminders ADD COLUMN include_message_in_email INTEGER DEFAULT 1")
 
     # Unique indexes and query performance indexes
     cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_reminder_idempotency ON reminder_notifications(idempotency_key) WHERE idempotency_key IS NOT NULL")
@@ -2520,12 +2526,16 @@ def claim_due_reminder_notifications(
         cur.execute("""
             SELECT n.id
             FROM reminder_notifications n
-            JOIN scheduled_doses d ON n.scheduled_dose_id = d.id
+            LEFT JOIN scheduled_doses d ON n.scheduled_dose_id = d.id
+            LEFT JOIN custom_reminders cr ON n.custom_reminder_id = cr.id
             WHERE (
                 (n.delivery_status IN ('pending', 'snoozed') AND n.scheduled_for <= ?)
                 OR (n.delivery_status = 'retry_scheduled' AND COALESCE(n.next_retry_at, n.scheduled_for) <= ?)
             )
-              AND d.status IN ('scheduled', 'snoozed')
+              AND (
+                (n.scheduled_dose_id IS NOT NULL AND d.status IN ('scheduled', 'snoozed'))
+                OR (n.custom_reminder_id IS NOT NULL AND cr.status = 'scheduled')
+              )
             ORDER BY n.scheduled_for ASC
             LIMIT ?
         """, (cutoff, cutoff, int(limit)))
@@ -2545,11 +2555,22 @@ def claim_due_reminder_notifications(
         )
         cur.execute(
             f"""
-            SELECT n.*, d.medicine_name, d.dose_amount, d.scheduled_time, d.scheduled_date,
-                   d.instructions, d.meal_relation, d.status AS dose_status,
+            SELECT n.*,
+                   COALESCE(d.medicine_name, cr.medicine_name, cr.title) AS medicine_name,
+                   d.dose_amount,
+                   COALESCE(d.scheduled_time, cr.scheduled_time) AS scheduled_time,
+                   COALESCE(d.scheduled_date, cr.scheduled_date) AS scheduled_date,
+                   COALESCE(d.instructions, cr.message) AS instructions,
+                   d.meal_relation,
+                   d.status AS dose_status,
+                   cr.title AS custom_title,
+                   cr.message AS custom_message,
+                   cr.timezone AS custom_timezone,
+                   COALESCE(cr.include_message_in_email, 1) AS include_message_in_email,
                    u.email AS user_email, u.full_name AS user_name, COALESCE(u.email_verified, 0) AS email_verified
             FROM reminder_notifications n
-            JOIN scheduled_doses d ON n.scheduled_dose_id = d.id
+            LEFT JOIN scheduled_doses d ON n.scheduled_dose_id = d.id
+            LEFT JOIN custom_reminders cr ON n.custom_reminder_id = cr.id
             JOIN users u ON n.user_id = u.user_id
             WHERE n.id IN ({placeholders}) AND n.claimed_by = ? AND n.delivery_status = 'processing'
             ORDER BY n.scheduled_for ASC
@@ -2566,6 +2587,210 @@ def claim_due_reminder_notifications(
         except Exception:
             pass
         return []
+    finally:
+        conn.close()
+
+
+def _local_date_time_to_utc_iso(date_str: str, time_str: str, tz_name: str = "UTC") -> str:
+    import datetime as _dt
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo(tz_name or "UTC")
+    except Exception:
+        tz = _dt.timezone.utc
+    d_part = _dt.date.fromisoformat(str(date_str).strip())
+    t_parts = [int(x) for x in str(time_str).strip().split(":")[:2]]
+    t_part = _dt.time(hour=t_parts[0], minute=t_parts[1])
+    local_dt = _dt.datetime.combine(d_part, t_part, tzinfo=tz)
+    return local_dt.astimezone(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def create_custom_reminder(
+    user_id: int,
+    title: str,
+    message: str,
+    scheduled_date: str,
+    scheduled_time: str,
+    timezone: str = "UTC",
+    repeat_rule: str = "once",
+    channel: str = "both",
+    patient_id: Optional[int] = None,
+    medicine_name: Optional[str] = None,
+    include_message_in_email: bool = True,
+    lead_minutes: int = 0,
+) -> List[int]:
+    """
+    Creates one or more dated custom reminders (single, daily, every_12h, weekly)
+    for user_id, converts local date/time into canonical UTC timestamps, and enqueues
+    reminder_notifications on the selected channels (in_app / email / both).
+    """
+    import datetime as _dt
+    clean_title = (title or "").strip() or "Medication & Health Reminder"
+    clean_msg = (message or "").strip() or "Please check your DoseWeave medication schedule."
+    clean_tz = (timezone or "UTC").strip()
+    norm_rule = (repeat_rule or "once").strip().lower()
+    norm_ch = (channel or "both").strip().lower()
+    if norm_ch not in ("in_app", "email", "both"):
+        norm_ch = "both"
+
+    try:
+        from zoneinfo import ZoneInfo
+        tz_obj = ZoneInfo(clean_tz)
+    except Exception:
+        tz_obj = _dt.timezone.utc
+        clean_tz = "UTC"
+
+    d_part = _dt.date.fromisoformat(str(scheduled_date).strip())
+    t_parts = [int(x) for x in str(scheduled_time).strip().split(":")[:2]]
+    start_local = _dt.datetime.combine(d_part, _dt.time(hour=t_parts[0], minute=t_parts[1]), tzinfo=tz_obj)
+
+    if norm_rule == "daily":
+        occ_locals = [start_local + _dt.timedelta(days=i) for i in range(7)]
+    elif norm_rule == "every_12h":
+        occ_locals = [start_local + _dt.timedelta(hours=12 * i) for i in range(14)]
+    elif norm_rule == "weekly":
+        occ_locals = [start_local + _dt.timedelta(weeks=i) for i in range(4)]
+    else:
+        occ_locals = [start_local]
+
+    conn = get_db_connection()
+    created_ids: List[int] = []
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT email, COALESCE(email_verified, 0) AS email_verified FROM users WHERE user_id = ?", (user_id,))
+        u_row = cur.fetchone()
+        if not u_row:
+            return []
+        email_verified = bool(u_row["email_verified"])
+        user_email = u_row["email"] or ""
+
+        # Respect explicit email consent when creating an email custom reminder
+        if norm_ch in ("email", "both") and email_verified:
+            cur.execute(
+                """
+                INSERT INTO reminder_preferences (user_id, email_enabled, email_address, timezone, in_app_enabled)
+                VALUES (?, 1, ?, ?, 1)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    email_enabled = 1,
+                    email_address = COALESCE(NULLIF(email_address, ''), excluded.email_address),
+                    timezone = excluded.timezone,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (user_id, user_email, clean_tz),
+            )
+
+        channels_to_queue = []
+        if norm_ch in ("in_app", "both"):
+            channels_to_queue.append("in_app")
+        if norm_ch in ("email", "both"):
+            channels_to_queue.append("email")
+
+        for occ_dt in occ_locals:
+            occ_date = occ_dt.date().isoformat()
+            occ_time = occ_dt.strftime("%H:%M")
+            utc_dt = occ_dt.astimezone(_dt.timezone.utc)
+            utc_iso = utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+            remind_iso = (utc_dt - _dt.timedelta(minutes=max(0, int(lead_minutes or 0)))).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            cur.execute(
+                """
+                INSERT INTO custom_reminders (
+                    user_id, patient_id, title, message, medicine_name,
+                    scheduled_date, scheduled_time, timezone, scheduled_timestamp_utc,
+                    repeat_rule, channel, include_message_in_email, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'scheduled')
+                """,
+                (
+                    user_id,
+                    patient_id,
+                    clean_title,
+                    clean_msg,
+                    (medicine_name or "").strip() or None,
+                    occ_date,
+                    occ_time,
+                    clean_tz,
+                    utc_iso,
+                    norm_rule,
+                    norm_ch,
+                    1 if include_message_in_email else 0,
+                ),
+            )
+            cr_id = int(cur.lastrowid)
+            created_ids.append(cr_id)
+
+            for ch in channels_to_queue:
+                idem = f"custom:{cr_id}:{ch}:{remind_iso}"
+                cur.execute(
+                    """
+                    INSERT OR IGNORE INTO reminder_notifications (
+                        custom_reminder_id, user_id, patient_id, channel, event_type,
+                        idempotency_key, scheduled_for, delivery_status
+                    ) VALUES (?, ?, ?, ?, 'custom_reminder', ?, ?, 'pending')
+                    """,
+                    (cr_id, user_id, patient_id or 0, ch, idem, remind_iso),
+                )
+
+        conn.commit()
+        return created_ids
+    finally:
+        conn.close()
+
+
+def get_custom_reminders(user_id: int, limit: int = 50) -> List[Dict[str, Any]]:
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT cr.*,
+                   (SELECT MAX(rn.delivery_status) FROM reminder_notifications rn WHERE rn.custom_reminder_id = cr.id AND rn.channel = 'email') AS email_delivery_status,
+                   (SELECT MAX(rn.delivery_status) FROM reminder_notifications rn WHERE rn.custom_reminder_id = cr.id AND rn.channel = 'in_app') AS in_app_delivery_status,
+                   (SELECT MAX(rn.error_message) FROM reminder_notifications rn WHERE rn.custom_reminder_id = cr.id AND rn.error_message IS NOT NULL) AS last_error
+            FROM custom_reminders cr
+            WHERE cr.user_id = ?
+            ORDER BY cr.scheduled_timestamp_utc DESC, cr.id DESC
+            LIMIT ?
+            """,
+            (user_id, int(limit)),
+        )
+        return [dict(r) for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def cancel_custom_reminder(custom_reminder_id: int, user_id: int) -> bool:
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE custom_reminders SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?",
+            (custom_reminder_id, user_id),
+        )
+        if cur.rowcount == 0:
+            conn.commit()
+            return False
+        cur.execute(
+            """
+            UPDATE reminder_notifications
+            SET delivery_status = 'cancelled', error_message = 'Cancelled by user'
+            WHERE custom_reminder_id = ? AND user_id = ? AND delivery_status IN ('pending', 'due', 'snoozed', 'retry_scheduled')
+            """,
+            (custom_reminder_id, user_id),
+        )
+        conn.commit()
+        return True
+    finally:
+        conn.close()
+
+
+def mark_custom_reminder_status(custom_reminder_id: int, status: str) -> None:
+    conn = get_db_connection()
+    try:
+        conn.execute(
+            "UPDATE custom_reminders SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            (status, custom_reminder_id),
+        )
+        conn.commit()
     finally:
         conn.close()
 

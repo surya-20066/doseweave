@@ -19,10 +19,13 @@ from database.database import (
     update_dose_status, get_adherence_stats, get_adherence_records,
     get_reminder_preferences, save_reminder_preferences,
     update_patient_routine, add_medication, delete_medication,
-    save_recognition_record, save_prescription_record, log_audit_event
+    save_recognition_record, save_prescription_record, log_audit_event,
+    create_custom_reminder, get_custom_reminders, cancel_custom_reminder,
+    get_user_by_id,
 )
 from services.scheduling_engine import scheduling_engine
 from services.reminder_service import reminder_service
+from services.email_service import email_service
 from services.medicine_service import medicine_service
 from services.interaction_service import interaction_service
 from services.gemini_service import gemini_service
@@ -495,6 +498,148 @@ def render_ai_reminder():
                 if st.button("🔄 Recalculate / Regenerate Schedule", key="btn_regen_sched", use_container_width=True):
                     st.session_state.force_regenerate_schedule = True
                     st.rerun()
+
+    # =========================================================================
+    # SMART CUSTOM DATE, TIME & MESSAGE REMINDERS (CONNECTED TO USER EMAIL)
+    # =========================================================================
+    st.markdown("---")
+    st.markdown("#### 🗓️ Smart Custom Schedule & Email Reminders")
+    st.caption("Schedule custom date, time, and personalized reminder messages delivered to your registered DoseWeave email & In-App Notification Bell.")
+
+    live_user = get_user_by_id(user_id) or user or {}
+    reg_email = (live_user.get("email") or "").strip()
+    is_email_ver = bool(live_user.get("email_verified"))
+    prefs_now = get_reminder_preferences(user_id)
+    email_srv_ok, email_srv_msg = email_service.is_configured()
+
+    with st.container(border=True):
+        st.markdown(
+            f"**Recipient Account Email:** `{reg_email or 'Not set'}` &nbsp;|&nbsp; "
+            f"**Status:** `{'Verified ✓' if is_email_ver else 'Unverified (verify in Profile to unlock email)'}` &nbsp;|&nbsp; "
+            f"**Sender:** `{'Active (' + email_srv_msg + ')' if email_srv_ok else email_srv_msg}`"
+        )
+        if not is_email_ver:
+            st.warning("Your email address is not verified yet. In-app reminders will still work immediately; verify your email in **Profile → Email Verification** (or sign in with Google) to enable email reminders.")
+
+        tz_choices = ["Asia/Kolkata", "UTC", "America/New_York", "America/Chicago", "America/Los_Angeles", "Europe/London", "Europe/Berlin"]
+        cur_tz = prefs_now.get("timezone") or (patient.get("timezone") if patient else "Asia/Kolkata") or "Asia/Kolkata"
+        if cur_tz not in tz_choices:
+            tz_choices.insert(0, cur_tz)
+
+        try:
+            from zoneinfo import ZoneInfo
+            local_now_dt = datetime.datetime.now(datetime.timezone.utc).astimezone(ZoneInfo(cur_tz))
+        except Exception:
+            local_now_dt = datetime.datetime.now()
+
+        med_names_list = [m.get("medicine_name", "").strip() for m in medications if m.get("medicine_name")]
+
+        with st.form("smart_custom_reminder_form"):
+            cr_c1, cr_c2 = st.columns([1.4, 1])
+            with cr_c1:
+                cr_title = st.text_input(
+                    "Reminder Title *",
+                    placeholder="e.g. Evening Metformin 500mg or Blood Pressure Check",
+                )
+            with cr_c2:
+                cr_med_pick = st.selectbox(
+                    "Link Active Medicine (Optional)",
+                    options=["Custom / General Reminder"] + med_names_list,
+                )
+
+            dt_c1, dt_c2, dt_c3 = st.columns(3)
+            with dt_c1:
+                cr_date = st.date_input("Reminder Date *", value=local_now_dt.date(), min_value=local_now_dt.date() - datetime.timedelta(days=1))
+            with dt_c2:
+                default_t = (local_now_dt + datetime.timedelta(minutes=5)).time().replace(second=0, microsecond=0)
+                cr_time = st.time_input("Reminder Time *", value=default_t)
+            with dt_c3:
+                cr_tz = st.selectbox("Timezone", options=tz_choices, index=tz_choices.index(cur_tz))
+
+            opt_c1, opt_c2, opt_c3 = st.columns(3)
+            with opt_c1:
+                repeat_map = {
+                    "once": "Once (Exact Date & Time)",
+                    "daily": "Daily (7 days)",
+                    "every_12h": "Every 12 Hours (7 days)",
+                    "weekly": "Weekly (4 weeks)",
+                }
+                cr_repeat = st.selectbox("Repeat Schedule", options=list(repeat_map.keys()), format_func=lambda k: repeat_map[k])
+            with opt_c2:
+                ch_map = {
+                    "both": "Email + In-App Bell",
+                    "in_app": "In-App Bell Only",
+                    "email": "Email Only",
+                }
+                cr_channel = st.selectbox("Delivery Channel", options=list(ch_map.keys()), format_func=lambda k: ch_map[k])
+            with opt_c3:
+                cr_include_note = st.checkbox("Include custom message inside email", value=True)
+
+            cr_msg = st.text_area(
+                "Reminder Message *",
+                placeholder="e.g. Take 1 tablet after dinner with a full glass of water.",
+                height=85,
+            )
+            submit_custom_rem = st.form_submit_button("📅 Schedule Smart Reminder", type="primary", use_container_width=True)
+
+        if submit_custom_rem:
+            eff_title = cr_title.strip() or (f"{cr_med_pick} Reminder" if cr_med_pick != "Custom / General Reminder" else "")
+            if not eff_title or not cr_msg.strip():
+                st.error("Please enter both a Reminder Title (or select a medicine) and a Reminder Message.")
+            elif cr_channel == "email" and not is_email_ver:
+                st.error("Email-only reminders require a verified email address. Select 'Email + In-App Bell' or verify your email in Profile.")
+            else:
+                med_link = None if cr_med_pick == "Custom / General Reminder" else cr_med_pick
+                ids_created = create_custom_reminder(
+                    user_id=user_id,
+                    title=eff_title,
+                    message=cr_msg.strip(),
+                    scheduled_date=cr_date.isoformat(),
+                    scheduled_time=cr_time.strftime("%H:%M"),
+                    timezone=cr_tz,
+                    repeat_rule=cr_repeat,
+                    channel=cr_channel,
+                    patient_id=patient_id,
+                    medicine_name=med_link,
+                    include_message_in_email=cr_include_note,
+                )
+                if ids_created:
+                    log_audit_event(user_id, "CUSTOM_REMINDER_CREATED", "custom_reminders", ids_created[0], f"Scheduled {len(ids_created)} reminder(s) starting {cr_date.isoformat()} {cr_time.strftime('%H:%M')} ({cr_tz})")
+                    st.success(f"Scheduled {len(ids_created)} reminder occurrence(s) for {cr_date.isoformat()} at {cr_time.strftime('%H:%M')} ({cr_tz}).")
+                    st.rerun()
+                else:
+                    st.error("Unable to create reminder. Please try again.")
+
+    # List & Manage Scheduled Custom Reminders
+    my_custom_rems = get_custom_reminders(user_id, limit=20)
+    if my_custom_rems:
+        st.markdown("##### 📋 Your Scheduled & Recent Custom Reminders")
+        for cr in my_custom_rems:
+            cr_id = cr["id"]
+            st_val = str(cr.get("status", "scheduled")).upper()
+            e_st = cr.get("email_delivery_status") or "-"
+            in_st = cr.get("in_app_delivery_status") or "-"
+            with st.container(border=True):
+                rc1, rc2, rc3 = st.columns([2.6, 0.9, 0.9])
+                with rc1:
+                    st.markdown(f"**{cr['title']}** &nbsp;•&nbsp; `{cr['scheduled_date']} {cr['scheduled_time']} ({cr.get('timezone', 'UTC')})` &nbsp;•&nbsp; Status: **{st_val}**")
+                    st.caption(f"{cr['message']}  |  Channel: `{cr.get('channel')}` (Email queue: `{e_st}`, In-app queue: `{in_st}`)")
+                    if cr.get("last_error"):
+                        st.caption(f"⚠️ {cr['last_error']}")
+                with rc2:
+                    if cr.get("status") == "scheduled":
+                        if st.button("⚡ Send Now", key=f"btn_cr_send_{cr_id}", use_container_width=True):
+                            ok_now, msg_now = reminder_service.send_custom_reminder_now(cr_id, user_id)
+                            if ok_now:
+                                st.success(msg_now)
+                                st.rerun()
+                            else:
+                                st.error(msg_now)
+                with rc3:
+                    if cr.get("status") == "scheduled":
+                        if st.button("✕ Cancel", key=f"btn_cr_cancel_{cr_id}", use_container_width=True):
+                            cancel_custom_reminder(cr_id, user_id)
+                            st.rerun()
 
     # Progression to Step 4
     st.markdown("<div style='margin-top: 2.5rem;'></div>", unsafe_allow_html=True)

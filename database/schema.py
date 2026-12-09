@@ -240,6 +240,7 @@ CREATE TABLE IF NOT EXISTS reminder_preferences (
 CREATE TABLE IF NOT EXISTS reminder_notifications (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     scheduled_dose_id INTEGER,
+    custom_reminder_id INTEGER,
     schedule_id INTEGER,
     schedule_version INTEGER DEFAULT 1,
     user_id INTEGER NOT NULL,
@@ -259,6 +260,26 @@ CREATE TABLE IF NOT EXISTS reminder_notifications (
     error_message TEXT,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY(scheduled_dose_id) REFERENCES scheduled_doses(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS custom_reminders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    patient_id INTEGER,
+    title TEXT NOT NULL,
+    message TEXT NOT NULL,
+    medicine_name TEXT,
+    scheduled_date TEXT NOT NULL,
+    scheduled_time TEXT NOT NULL,
+    timezone TEXT DEFAULT 'UTC',
+    scheduled_timestamp_utc TEXT NOT NULL,
+    repeat_rule TEXT DEFAULT 'once',
+    channel TEXT DEFAULT 'both',
+    include_message_in_email INTEGER DEFAULT 1,
+    status TEXT DEFAULT 'scheduled', -- 'scheduled', 'sent', 'cancelled', 'failed'
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(user_id) REFERENCES users(user_id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS notifications (

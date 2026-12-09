@@ -34,6 +34,10 @@ from database.database import (
     set_email_verification_token,
     sync_pending_reminders_for_user,
     verify_email_token,
+    mark_custom_reminder_status,
+    get_custom_reminders,
+    create_custom_reminder,
+    cancel_custom_reminder,
 )
 from services.email_service import email_service
 from utils.logging_config import logger
@@ -149,16 +153,23 @@ class ReminderService:
                     dose_amt = notif.get("dose_amount") or ""
                     sched_t = notif.get("scheduled_time") or ""
                     ev_type = notif.get("event_type") or "dose_due"
-                    title = f"Medication Reminder: {med_name}" if ev_type != "dose_snoozed" else f"Snoozed Reminder: {med_name}"
-                    msg = f"Scheduled for {sched_t} ({dose_amt}). {notif.get('instructions') or ''}".strip()
+                    cr_id = notif.get("custom_reminder_id")
+                    if cr_id:
+                        title = notif.get("custom_title") or f"Reminder: {med_name}"
+                        sched_d = notif.get("scheduled_date") or ""
+                        when_s = f"{sched_d} {sched_t}".strip()
+                        msg = f"[{when_s}] {notif.get('custom_message') or notif.get('instructions') or ''}".strip()
+                    else:
+                        title = f"Medication Reminder: {med_name}" if ev_type != "dose_snoozed" else f"Snoozed Reminder: {med_name}"
+                        msg = f"Scheduled for {sched_t} ({dose_amt}). {notif.get('instructions') or ''}".strip()
                     create_in_app_notification(
                         user_id=uid,
-                        patient_id=pid,
+                        patient_id=pid if pid else None,
                         category="medication_reminder",
                         event_type=ev_type,
                         title=title,
                         message=msg,
-                        priority="high" if ev_type == "dose_due" else "standard",
+                        priority="high" if ev_type in ("dose_due", "custom_reminder") else "standard",
                         action_page="ai_reminder",
                         action_label="Open Schedule",
                         related_schedule_id=notif.get("schedule_id"),
@@ -166,6 +177,8 @@ class ReminderService:
                         dedupe_key=f"inapp:{notif.get('idempotency_key') or nid}",
                     )
                     mark_notification_sent(nid, status="available_in_app")
+                    if cr_id:
+                        mark_custom_reminder_status(int(cr_id), "sent")
                     record_delivery_attempt(nid, uid, "in_app", "sqlite", int(notif.get("attempt_count") or 0) + 1, "sent", "")
                     succeeded += 1
 
@@ -187,7 +200,10 @@ class ReminderService:
 
                     recipient = (pref.get("email_address") or notif.get("user_email") or "").strip()
                     ev_type = notif.get("event_type") or "dose_due"
-                    if ev_type == "dose_upcoming":
+                    cr_id = notif.get("custom_reminder_id")
+                    if cr_id:
+                        tpl = "custom_reminder"
+                    elif ev_type == "dose_upcoming":
                         tpl = "upcoming_reminder"
                     elif ev_type == "missed_medication":
                         tpl = "missed_medication"
@@ -200,9 +216,13 @@ class ReminderService:
                             "patient_name": notif.get("user_name") or "DoseWeave Patient",
                             "medicine_name": notif.get("medicine_name"),
                             "dose_amount": notif.get("dose_amount"),
+                            "scheduled_date": notif.get("scheduled_date"),
                             "scheduled_time": notif.get("scheduled_time"),
-                            "timezone": pref.get("timezone") or "UTC",
+                            "timezone": notif.get("custom_timezone") or pref.get("timezone") or "UTC",
                             "instructions": notif.get("instructions"),
+                            "custom_title": notif.get("custom_title"),
+                            "custom_message": notif.get("custom_message"),
+                            "include_message_in_email": bool(notif.get("include_message_in_email", 1)),
                             "privacy_mode": pref.get("email_privacy_mode") or "private",
                             "action_page": "ai_reminder",
                         },
@@ -215,6 +235,8 @@ class ReminderService:
                     max_att = int(notif.get("max_attempts") or 3)
                     if ok:
                         mark_notification_sent(nid, status="email_accepted")
+                        if cr_id:
+                            mark_custom_reminder_status(int(cr_id), "sent")
                         record_delivery_attempt(nid, uid, "email", prov, attempt_num, "email_accepted", f"message_id={msg_id}" if msg_id else "")
                         succeeded += 1
                     else:
@@ -223,6 +245,8 @@ class ReminderService:
                             backoff_mins = 5 * (2 ** (attempt_num - 1))
                             retry_iso = (ref_now + datetime.timedelta(minutes=backoff_mins)).strftime("%Y-%m-%dT%H:%M:%SZ")
                         mark_notification_failed(nid, msg, retry_at_iso=retry_iso)
+                        if cr_id and not retry_iso:
+                            mark_custom_reminder_status(int(cr_id), "failed")
                         record_delivery_attempt(nid, uid, "email", prov, attempt_num, "retry_scheduled" if retry_iso else "failed", msg)
                         failed += 1
                 else:
@@ -753,6 +777,79 @@ class ReminderService:
                             1, "email_accepted" if res.get("ok") else "failed",
                             f"message_id={res.get('message_id')}" if res.get("ok") and res.get("message_id") else str(res.get("message") or ""),
                         )
+
+    def send_custom_reminder_now(self, custom_reminder_id: int, user_id: int) -> Tuple[bool, str]:
+        """Immediately dispatches a user's custom reminder (verified ownership + email verification enforced)."""
+        conn = get_db_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                SELECT cr.*, u.email AS user_email, u.full_name AS user_name, COALESCE(u.email_verified, 0) AS email_verified
+                FROM custom_reminders cr
+                JOIN users u ON cr.user_id = u.user_id
+                WHERE cr.id = ? AND cr.user_id = ?
+                """,
+                (custom_reminder_id, user_id),
+            )
+            row = cur.fetchone()
+        finally:
+            conn.close()
+
+        if not row:
+            return False, "Reminder not found or access denied."
+        cr = dict(row)
+        pref = get_reminder_preferences(user_id)
+        ch = (cr.get("channel") or "both").lower()
+
+        in_app_done = False
+        if ch in ("in_app", "both") and pref.get("in_app_enabled", 1):
+            create_in_app_notification(
+                user_id=user_id,
+                patient_id=cr.get("patient_id") or None,
+                category="medication_reminder",
+                event_type="custom_reminder",
+                title=cr.get("title") or "Scheduled Reminder",
+                message=f"[{cr.get('scheduled_date')} {cr.get('scheduled_time')}] {cr.get('message') or ''}".strip(),
+                priority="high",
+                action_page="ai_reminder",
+                action_label="Open AI Reminder",
+                dedupe_key=f"custom_now:{custom_reminder_id}:{int(time.time())}",
+            )
+            in_app_done = True
+
+        if ch in ("email", "both"):
+            if not cr.get("email_verified"):
+                return in_app_done, "In-app notification created, but email was blocked because your email address is not verified yet."
+            recipient = (pref.get("email_address") or cr.get("user_email") or "").strip()
+            send_res = email_service.send_email_detailed(
+                recipient_email=recipient,
+                template_type="custom_reminder",
+                context={
+                    "patient_name": cr.get("user_name") or "DoseWeave Patient",
+                    "scheduled_date": cr.get("scheduled_date"),
+                    "scheduled_time": cr.get("scheduled_time"),
+                    "timezone": cr.get("timezone") or pref.get("timezone") or "UTC",
+                    "custom_title": cr.get("title"),
+                    "custom_message": cr.get("message"),
+                    "include_message_in_email": bool(cr.get("include_message_in_email", 1)),
+                    "privacy_mode": pref.get("email_privacy_mode") or "private",
+                    "action_page": "ai_reminder",
+                },
+            )
+            ok = bool(send_res.get("ok"))
+            msg = str(send_res.get("message") or "")
+            prov = str(send_res.get("provider") or "email_api")
+            record_delivery_attempt(None, user_id, "email", prov, 1, "email_accepted" if ok else "failed", msg)
+            if ok:
+                mark_custom_reminder_status(custom_reminder_id, "sent")
+                return True, f"Reminder dispatched to {recipient}: {msg}"
+            return False, msg
+
+        if in_app_done:
+            mark_custom_reminder_status(custom_reminder_id, "sent")
+            return True, "In-app reminder sent."
+        return False, "No active notification channel enabled for this reminder."
 
     def send_email_notification(
         self,

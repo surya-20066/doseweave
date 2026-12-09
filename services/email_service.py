@@ -159,6 +159,29 @@ class EmailService:
                     "Please follow your confirmed medication instructions and sign in to DoseWeave to view details and record your dose."
                 )
             cta_label = "Open Medication Dashboard"
+        elif template_type == "custom_reminder":
+            custom_title = (context.get("custom_title") or "Scheduled Reminder").strip()
+            custom_message = (context.get("custom_message") or "").strip()
+            sched_date = (context.get("scheduled_date") or "").strip()
+            include_msg = bool(context.get("include_message_in_email", True)) or (privacy_mode == "detailed")
+            when_str = f"{sched_date} at {time_display}".strip() if sched_date and time_display else (time_display or sched_date)
+            when_line = f"Scheduled Date & Time: {when_str}\n" if when_str else ""
+            if include_msg and custom_message:
+                subject = f"DoseWeave AI — {custom_title}"
+                headline = custom_title
+                body_text = (
+                    when_line
+                    + f"Reminder Message: {custom_message}\n\n"
+                    + "Please follow your confirmed medication instructions and check your DoseWeave AI Reminder schedule."
+                )
+            else:
+                subject = "DoseWeave AI — Scheduled Reminder"
+                headline = "Your Scheduled Reminder"
+                body_text = (
+                    when_line
+                    + "You have a scheduled reminder in DoseWeave AI. Sign in to view your custom note and medication schedule."
+                )
+            cta_label = "Open AI Reminder Dashboard"
         elif template_type == "daily_summary":
             subject = "DoseWeave AI — Daily Medication Summary"
             headline = "Your Daily Medication Summary"

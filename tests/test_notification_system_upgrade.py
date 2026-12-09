@@ -33,6 +33,9 @@ from database.database import (
     archive_in_app_notification,
     get_admin_notification_metrics,
     flag_schedule_for_reassessment,
+    create_custom_reminder,
+    get_custom_reminders,
+    cancel_custom_reminder,
     get_db_connection,
 )
 from services.reminder_service import reminder_service
@@ -411,6 +414,183 @@ class TestNotificationSystemUpgrade(unittest.TestCase):
         self.assertIn("confirmed_deliveries", admin_m)
         self.assertIn("retry_attempts", admin_m)
         self.assertGreaterEqual(admin_m["accepted_submissions"], 1)
+
+    def test_10_custom_date_time_message_reminders(self):
+        uid, pid = self._make_patient_owner("custom_rem")
+        uid_other, _ = self._make_patient_owner("custom_rem_other")
+        conn = get_db_connection()
+        try:
+            conn.execute(
+                "UPDATE users SET email_verified = 1 WHERE user_id = ?",
+                (uid,),
+            )
+            conn.commit()
+            user_email = conn.execute(
+                "SELECT email FROM users WHERE user_id = ?",
+                (uid,),
+            ).fetchone()[0]
+        finally:
+            conn.close()
+
+        save_reminder_preferences(
+            uid,
+            in_app_enabled=True,
+            email_enabled=True,
+            email_address=user_email,
+            timezone="Asia/Kolkata",
+            email_privacy_mode="detailed",
+        )
+
+        # 1. One-time scheduled reminder at 10:30 IST (05:00 UTC)
+        created_ids = create_custom_reminder(
+            user_id=uid,
+            patient_id=pid,
+            title="Morning Thyroid Pill",
+            message="Take Levothyroxine 50mcg on empty stomach",
+            scheduled_date="2026-12-10",
+            scheduled_time="10:30",
+            timezone="Asia/Kolkata",
+            repeat_rule="once",
+            channel="both",
+            medicine_name="Levothyroxine",
+            include_message_in_email=True,
+        )
+        self.assertEqual(len(created_ids), 1)
+        cid = created_ids[0]
+
+        rems = get_custom_reminders(uid)
+        row = next(r for r in rems if r["id"] == cid)
+        self.assertEqual(row["scheduled_timestamp_utc"], "2026-12-10T05:00:00Z")
+        self.assertEqual(row["status"], "scheduled")
+
+        # Not due at 04:55 UTC (custom reminder stays scheduled, no notification for uid)
+        reminder_service.process_due_reminders(
+            "w-custom-early",
+            now_utc=datetime.datetime(2026, 12, 10, 4, 55, tzinfo=datetime.timezone.utc),
+        )
+        self.assertEqual(get_unread_notification_count(uid), 0)
+        still_sched = next(r for r in get_custom_reminders(uid) if r["id"] == cid)
+        self.assertEqual(still_sched["status"], "scheduled")
+
+        # Due at 05:01 UTC -> delivers in-app + email via configured sender
+        sent_messages = []
+
+        class _FakeSMTP:
+            def __init__(self, host, port, timeout=15):
+                self.host = host
+                self.port = port
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def ehlo(self):
+                pass
+
+            def starttls(self):
+                pass
+
+            def login(self, user, pw):
+                self.user = user
+
+            def sendmail(self, from_addr, to_addrs, msg_str):
+                sent_messages.append((from_addr, to_addrs, msg_str))
+
+        with patch.dict(
+            os.environ,
+            {
+                "EMAIL_PROVIDER": "smtp",
+                "SMTP_HOST": "smtp.gmail.com",
+                "SMTP_PORT": "587",
+                "SMTP_USERNAME": "suryasathwikm@gmail.com",
+                "SMTP_PASSWORD": "test-app-password",
+                "SMTP_FROM_EMAIL": "suryasathwikm@gmail.com",
+                "SMTP_USE_TLS": "true",
+            },
+            clear=False,
+        ), patch("smtplib.SMTP", _FakeSMTP):
+            due_res = reminder_service.process_due_reminders(
+                "w-custom-due",
+                now_utc=datetime.datetime(2026, 12, 10, 5, 1, tzinfo=datetime.timezone.utc),
+            )
+            self.assertGreaterEqual(due_res["succeeded"], 2)
+
+            # Verify privacy toggle in custom_reminder template
+            subj_priv, html_priv, text_priv = email_service.render_template(
+                "custom_reminder",
+                {
+                    "patient_name": "Test Patient",
+                    "title": "Secret Checkup",
+                    "message": "Sensitive private note",
+                    "scheduled_date": "2026-12-10",
+                    "scheduled_time": "10:30",
+                    "timezone": "Asia/Kolkata",
+                    "include_message_in_email": False,
+                    "privacy_mode": "private",
+                },
+            )
+            self.assertIn("Scheduled Reminder", subj_priv)
+            self.assertNotIn("Sensitive private note", text_priv)
+            self.assertNotIn("Sensitive private note", html_priv)
+
+            # Immediate Send Now (also checks ownership isolation first)
+            ok_other, msg_other = reminder_service.send_custom_reminder_now(cid, uid_other)
+            self.assertFalse(ok_other)
+            self.assertIn("not found", msg_other.lower())
+
+            created_now_ids = create_custom_reminder(
+                user_id=uid,
+                patient_id=pid,
+                title="Evening BP Check",
+                message="Check blood pressure before dinner",
+                scheduled_date="2026-12-20",
+                scheduled_time="19:00",
+                timezone="Asia/Kolkata",
+                repeat_rule="once",
+                channel="both",
+                include_message_in_email=True,
+            )
+            ok_now, _ = reminder_service.send_custom_reminder_now(created_now_ids[0], uid)
+            self.assertTrue(ok_now)
+
+        uid_msgs = [m for m in sent_messages if user_email in m[1]]
+        self.assertGreaterEqual(len(uid_msgs), 2)
+        self.assertEqual(uid_msgs[0][0], "suryasathwikm@gmail.com")
+        self.assertEqual(uid_msgs[0][1], [user_email])
+        self.assertGreaterEqual(get_unread_notification_count(uid), 2)
+
+        # 2. Daily repeat creates 7 dated occurrences and cancellation suppresses pending deliveries
+        daily_ids = create_custom_reminder(
+            user_id=uid,
+            patient_id=pid,
+            title="Daily Vitamin D",
+            message="Take after breakfast",
+            scheduled_date="2026-12-12",
+            scheduled_time="09:00",
+            timezone="UTC",
+            repeat_rule="daily",
+            channel="in_app",
+            include_message_in_email=False,
+        )
+        self.assertEqual(len(daily_ids), 7)
+
+        # Other user cannot cancel uid's reminder
+        self.assertFalse(cancel_custom_reminder(daily_ids[0], uid_other))
+        # Owner cancels first daily reminder and pending queue rows become cancelled
+        self.assertTrue(cancel_custom_reminder(daily_ids[0], uid))
+        conn = get_db_connection()
+        try:
+            rem_status = conn.execute("SELECT status FROM custom_reminders WHERE id = ?", (daily_ids[0],)).fetchone()[0]
+            q_pending = conn.execute(
+                "SELECT COUNT(*) FROM reminder_notifications WHERE custom_reminder_id = ? AND delivery_status = 'pending'",
+                (daily_ids[0],),
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(rem_status, "cancelled")
+        self.assertEqual(q_pending, 0)
 
 
 if __name__ == "__main__":
