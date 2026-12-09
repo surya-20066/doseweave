@@ -100,9 +100,17 @@ class TestSupabaseAuth(unittest.TestCase):
         self.assertEqual(bundle["patient"]["name"], "Existing Patient")
         self.assertEqual(len(bundle["medications"]), 1)
 
-        # Unsafe link conflict rejected
-        conflict = link_or_create_supabase_user(f"different-sub-{ts}", email, "Other", email_verified=True)
-        self.assertEqual(conflict.get("error"), "LINK_CONFLICT")
+        # Unverified external ID conflict is rejected, while verified Supabase identity re-links seamlessly preserving data
+        unverified_conflict = link_or_create_supabase_user(f"different-sub-{ts}", email, "Other", email_verified=False)
+        self.assertEqual(unverified_conflict.get("error"), "LINK_CONFLICT")
+
+        relinked = link_or_create_supabase_user(f"recreated-sub-{ts}", email, "Existing Patient", email_verified=True)
+        self.assertNotIn("error", relinked)
+        self.assertEqual(relinked["user_id"], uid)
+        self.assertEqual(relinked["supabase_user_id"], f"recreated-sub-{ts}")
+        bundle_after = get_patient_bundle(uid)
+        self.assertEqual(bundle_after["patient"]["name"], "Existing Patient")
+        self.assertEqual(len(bundle_after["medications"]), 1)
 
     def test_03_admin_blocked_from_google_oauth_and_patient_recovery(self):
         res_block = link_or_create_supabase_user("supa-admin-try", "admin@doseweave.ai", "Admin", email_verified=True)

@@ -873,12 +873,13 @@ def link_or_create_supabase_user(
                 return {"error": "ADMIN_OAUTH_BLOCKED", "message": "Administrator accounts cannot be accessed via Google or Supabase OAuth."}
             if existing.get("status") == "suspended":
                 return {"error": "ACCOUNT_SUSPENDED", "message": "This account is suspended. Contact an administrator."}
-            if existing.get("supabase_user_id") and existing["supabase_user_id"] != sub:
-                log_audit_event(existing["user_id"], "AUTH_CONFLICT", "users", existing["user_id"], "Conflicting supabase_user_id rejected", client_ip, severity="WARNING")
-                return {"error": "LINK_CONFLICT", "message": "This email is already linked to a different external identity."}
             if not email_verified:
+                if existing.get("supabase_user_id") and existing["supabase_user_id"] != sub:
+                    log_audit_event(existing["user_id"], "AUTH_CONFLICT", "users", existing["user_id"], "Conflicting unverified supabase_user_id rejected", client_ip, severity="WARNING")
+                    return {"error": "LINK_CONFLICT", "message": "This email is already linked to a different external identity."}
                 return {"error": "UNVERIFIED_EMAIL_LINK_BLOCKED", "message": "Email must be verified before linking to an existing DoseWeave account."}
 
+            old_sub = existing.get("supabase_user_id")
             cur.execute(
                 """
                 UPDATE users
@@ -895,7 +896,8 @@ def link_or_create_supabase_user(
             cur.execute("SELECT * FROM users WHERE user_id = ?", (existing["user_id"],))
             linked = dict(cur.fetchone())
             linked.pop("password_hash", None)
-            log_audit_event(linked["user_id"], "AUTH_LINKED", "users", linked["user_id"], f"Linked Supabase ({auth_provider}) ID to existing account {norm_email}", client_ip, severity="INFO")
+            audit_act = "AUTH_RELINKED" if (old_sub and old_sub != sub) else "AUTH_LINKED"
+            log_audit_event(linked["user_id"], audit_act, "users", linked["user_id"], f"Linked Supabase ({auth_provider}) ID to existing account {norm_email}", client_ip, severity="INFO")
             return linked
 
         # 3. Create new regular patient user (never admin) only when sign-up is permitted
