@@ -135,6 +135,16 @@ class TestMapsIntegration(unittest.TestCase):
             self.assertIsNone(rows[0]["phone"])
             self.assertIn("https://www.google.com/maps/dir/", rows[0]["directions_url"])
 
+    def test_06_node_discovery_and_vite_resolution(self):
+        from services.hospital_service import _find_node_binary, _resolve_node_command
+        node_bin = _find_node_binary()
+        self.assertTrue(node_bin and os.path.exists(node_bin), f"Expected Node.js executable, got {node_bin}")
+        resolved = _resolve_node_command(5173)
+        self.assertIsNotNone(resolved)
+        cmd, mode = resolved
+        self.assertEqual(mode, "node+vite")
+        self.assertIn("5173", cmd)
+
 
 if __name__ == "__main__":
     unittest.main()

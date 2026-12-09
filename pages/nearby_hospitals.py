@@ -138,7 +138,7 @@ def render_nearby_hospitals() -> None:
 
     # Ensure DoseWeave Healthcare Maps server is ready (auto-starts local Vite server if needed)
     with st.spinner("Connecting to DoseWeave Healthcare Maps..."):
-        maps_ready, status_msg = ensure_maps_server_running(timeout_seconds=15.0)
+        maps_ready, status_msg = ensure_maps_server_running(timeout_seconds=40.0)
 
     if not maps_ready:
         _render_offline_emergency_fallback(status_msg)

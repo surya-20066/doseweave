@@ -129,6 +129,33 @@ def is_maps_server_reachable(base_url: Optional[str] = None, timeout: float = 0.
         return False
 
 
+def _find_node_binary() -> Optional[str]:
+    """Locates Node.js executable on PATH or standard Windows install/tooling directories."""
+    node_bin = shutil.which("node")
+    if node_bin:
+        return node_bin
+    if os.name == "nt":
+        import glob as _glob
+        fixed_candidates = [
+            r"C:\Program Files\nodejs\node.exe",
+            r"C:\Program Files (x86)\nodejs\node.exe",
+            os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "nodejs", "node.exe"),
+            os.path.join(os.environ.get("NVM_SYMLINK", ""), "node.exe") if os.environ.get("NVM_SYMLINK") else "",
+            os.path.join(os.environ.get("USERPROFILE", ""), "scoop", "shims", "node.exe"),
+        ]
+        for cand in fixed_candidates:
+            if cand and os.path.exists(cand):
+                return cand
+        pw_cands = sorted(
+            _glob.glob(os.path.join(os.environ.get("LOCALAPPDATA", ""), "ms-playwright-go", "*", "node.exe")),
+            reverse=True,
+        )
+        for cand in pw_cands:
+            if os.path.exists(cand):
+                return cand
+    return None
+
+
 def _resolve_node_command(port: int) -> Optional[Tuple[List[str], str]]:
     """Builds the safest local command to start the Vite/TanStack Start maps server."""
     if not os.path.exists(os.path.join(MAPS_DIR, "package.json")):
@@ -137,11 +164,7 @@ def _resolve_node_command(port: int) -> Optional[Tuple[List[str], str]]:
         return None
 
     vite_bin = os.path.join(MAPS_DIR, "node_modules", "vite", "bin", "vite.js")
-    node_bin = shutil.which("node")
-    if not node_bin and os.name == "nt":
-        candidate_node = r"C:\Program Files\nodejs\node.exe"
-        if os.path.exists(candidate_node):
-            node_bin = candidate_node
+    node_bin = _find_node_binary()
 
     if node_bin and os.path.exists(vite_bin):
         return [node_bin, vite_bin, "dev", "--port", str(port), "--strictPort"], "node+vite"
@@ -157,7 +180,7 @@ def _resolve_node_command(port: int) -> Optional[Tuple[List[str], str]]:
     return None
 
 
-def ensure_maps_server_running(timeout_seconds: float = 15.0) -> Tuple[bool, str]:
+def ensure_maps_server_running(timeout_seconds: float = 40.0) -> Tuple[bool, str]:
     """
     Ensures the DoseWeave Healthcare Maps app is reachable.
     If DOSEWEAVE_MAPS_URL targets localhost/127.0.0.1 and is not running yet,
@@ -201,13 +224,18 @@ def ensure_maps_server_running(timeout_seconds: float = 15.0) -> Tuple[bool, str
                     _SPAWNED_LOG_HANDLE.close()
                 except Exception:
                     pass
-            _SPAWNED_LOG_HANDLE = open(MAPS_LOG_PATH, "a", encoding="utf-8")
+            _SPAWNED_LOG_HANDLE = open(MAPS_LOG_PATH, "a", encoding="utf-8", buffering=1)
 
             creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+            child_env = os.environ.copy()
+            exe_dir = os.path.dirname(cmd[0]) if cmd else ""
+            if exe_dir and os.path.isdir(exe_dir):
+                child_env["PATH"] = f"{exe_dir}{os.pathsep}{child_env.get('PATH', '')}"
             try:
                 _SPAWNED_MAPS_PROCESS = subprocess.Popen(
                     cmd,
                     cwd=MAPS_DIR,
+                    env=child_env,
                     stdout=_SPAWNED_LOG_HANDLE,
                     stderr=subprocess.STDOUT,
                     creationflags=creationflags,

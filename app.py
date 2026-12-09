@@ -5,6 +5,8 @@ Main Application Router and Layout Controller
 """
 
 import os
+import sys
+import threading
 import streamlit as st
 import streamlit.components.v1 as components
 from dotenv import load_dotenv
@@ -42,10 +44,25 @@ if css_content:
 from database.database import init_db
 from services.reminder_service import reminder_service
 
+def _ensure_local_maps_started():
+    """Starts the bundled localhost Vite Maps server in the background if configured for localhost."""
+    try:
+        from urllib.parse import urlparse
+        from services.hospital_service import get_maps_base_url, is_maps_server_reachable, ensure_maps_server_running
+        maps_url = get_maps_base_url()
+        host = (urlparse(maps_url).hostname or "").lower()
+        if host in ("localhost", "127.0.0.1", "::1") and not is_maps_server_reachable(maps_url, timeout=0.4):
+            ensure_maps_server_running(timeout_seconds=40.0)
+    except Exception:
+        pass
+
+
 @st.cache_resource(show_spinner=False)
 def ensure_core_services_ready():
     init_db()
     reminder_service.start_background_worker()
+    if "unittest" not in sys.modules and not os.environ.get("PYTEST_CURRENT_TEST"):
+        threading.Thread(target=_ensure_local_maps_started, name="DoseWeaveMapsBoot", daemon=True).start()
     return True
 
 ensure_core_services_ready()
