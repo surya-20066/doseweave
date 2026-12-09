@@ -129,10 +129,7 @@ def render_patient_info():
         st.session_state["_pi_conditions"] = selected_conditions
         st.session_state["_pi_organs"] = (kidney_cond, liver_cond, preg_status, lab_notes)
 
-    if hasattr(st, "fragment"):
-        st.fragment(_med_history_body)()
-    else:
-        _med_history_body()
+    _med_history_body()
 
     st.markdown("<div style='margin-top: 1.5rem;'></div>", unsafe_allow_html=True)
 
@@ -528,12 +525,9 @@ def render_patient_info():
                         st.session_state.force_regenerate_schedule = True
                         st.session_state.pop("_proposed_sched_sig", None)
                         flash_feedback("Routine anchors saved! Schedule will align with your updated meal and sleep times.", icon="⏱️", scope_key="pi_routine")
-                        fragment_rerun()
+                        st.rerun()
 
-        if hasattr(st, "fragment"):
-            st.fragment(_routine_anchors_body)()
-        else:
-            _routine_anchors_body()
+        _routine_anchors_body()
 
     st.markdown("<div style='margin-top: 1.5rem;'></div>", unsafe_allow_html=True)
 
@@ -573,7 +567,7 @@ def render_patient_info():
                     if st.button(f"🗑️ Remove Item #{idx + 1}", key=f"del_food_btn_{idx}"):
                         st.session_state.food_list_state.pop(idx)
                         flash_feedback(f"Removed dietary item #{idx + 1}.", level="info", icon="🗑️", scope_key="pi_food")
-                        fragment_rerun()
+                        st.rerun()
 
         if st.button("➕ Add Food / Drink Item", key="add_food_row_btn"):
             st.session_state.food_list_state.append({
@@ -583,12 +577,9 @@ def render_patient_info():
                 "time_consumed": "Lunch",
                 "relationship_to_med": "With Medicine",
             })
-            fragment_rerun()
+            st.rerun()
 
-    if hasattr(st, "fragment"):
-        st.fragment(_food_lifestyle_body)()
-    else:
-        _food_lifestyle_body()
+    _food_lifestyle_body()
 
     st.markdown("<div style='margin-top: 1.5rem;'></div>", unsafe_allow_html=True)
 
@@ -626,10 +617,7 @@ def render_patient_info():
                     })
         st.session_state["_pi_symptoms"] = selected_symptoms
 
-    if hasattr(st, "fragment"):
-        st.fragment(_symptoms_body)()
-    else:
-        _symptoms_body()
+    _symptoms_body()
 
     st.markdown("<div style='margin-top: 2rem;'></div>", unsafe_allow_html=True)
 

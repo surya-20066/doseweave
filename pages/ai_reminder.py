@@ -503,19 +503,19 @@ def render_ai_reminder():
                             reminder_service.mark_dose_taken(d["id"], user_id=user_id, patient_id=patient_id)
                             st.session_state.patient_dirty = True
                             flash_feedback(f"Marked {d['medicine_name']} ({t_display}) as Taken.", icon="✅", scope_key="ai_rem_today")
-                            fragment_rerun()
+                            st.rerun()
                     with btn_c2:
                         if st.button("✕ Missed", key=f"btn_missed_{d['id']}", use_container_width=True):
                             reminder_service.mark_dose_missed(d["id"], user_id=user_id, patient_id=patient_id)
                             st.session_state.patient_dirty = True
                             flash_feedback(f"Marked {d['medicine_name']} ({t_display}) as Missed.", level="warning", icon="⚠️", scope_key="ai_rem_today")
-                            fragment_rerun()
+                            st.rerun()
                     with btn_c3:
                         if st.button(f"⏸️ Snooze {snooze_mins}m", key=f"btn_snooze_{d['id']}", use_container_width=True):
                             reminder_service.snooze_dose(d["id"], minutes=snooze_mins, user_id=user_id, patient_id=patient_id)
                             st.session_state.patient_dirty = True
                             flash_feedback(f"Snoozed {d['medicine_name']} for {snooze_mins} minutes.", level="info", icon="⏸️", scope_key="ai_rem_today")
-                            fragment_rerun()
+                            st.rerun()
                     with btn_c4:
                         with st.popover("📖 Details"):
                             mono = medicine_service.get_medicine_details(d["medicine_name"])
@@ -527,10 +527,7 @@ def render_ai_reminder():
 
                     st.markdown("<div style='margin-bottom: 0.5rem;'></div>", unsafe_allow_html=True)
 
-            if hasattr(st, "fragment"):
-                st.fragment(_today_sched_body)()
-            else:
-                _today_sched_body()
+            _today_sched_body()
 
             # Regenerate / Modify Schedule Control (full page switch back to optimizer view)
             st.markdown("<div style='margin-top: 1.5rem;'></div>", unsafe_allow_html=True)
@@ -653,7 +650,7 @@ def render_ai_reminder():
                             icon="🗓️",
                             scope_key="ai_rem_custom",
                         )
-                        fragment_rerun()
+                        st.rerun()
                     else:
                         st.error("Unable to create reminder. Please try again.")
 
@@ -680,7 +677,7 @@ def render_ai_reminder():
                                 ok_now, msg_now = reminder_service.send_custom_reminder_now(cr_id, user_id)
                                 if ok_now:
                                     flash_feedback(msg_now, icon="📨", scope_key="ai_rem_custom")
-                                    fragment_rerun()
+                                    st.rerun()
                                 else:
                                     st.error(msg_now)
                     with rc3:
@@ -688,12 +685,9 @@ def render_ai_reminder():
                             if st.button("✕ Cancel", key=f"btn_cr_cancel_{cr_id}", use_container_width=True):
                                 cancel_custom_reminder(cr_id, user_id)
                                 flash_feedback(f"Cancelled reminder '{cr['title']}'.", level="info", icon="🗑️", scope_key="ai_rem_custom")
-                                fragment_rerun()
+                                st.rerun()
 
-    if hasattr(st, "fragment"):
-        st.fragment(_custom_rem_body)()
-    else:
-        _custom_rem_body()
+    _custom_rem_body()
 
     # Progression to Step 4
     st.markdown("<div style='margin-top: 2.5rem;'></div>", unsafe_allow_html=True)

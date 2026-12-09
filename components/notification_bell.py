@@ -16,7 +16,6 @@ from database.database import (
     get_patient_by_user,
 )
 from services.reminder_service import reminder_service
-from utils.ui_feedback import fragment_rerun
 
 CATEGORY_ICONS = {
     "medication_reminder": "💊",
@@ -66,7 +65,7 @@ def _render_bell_inner(user_id: int):
         with hc2:
             if unread > 0 and st.button("Mark all read", key="bell_mark_all_read", use_container_width=True):
                 mark_all_in_app_notifications_read(user_id)
-                fragment_rerun()
+                st.rerun(scope="fragment") if hasattr(st, "fragment") else st.rerun()
 
         recent = get_user_in_app_notifications(user_id, filter_mode="all", limit=6, offset=0)
         needs_patient = any(
@@ -101,11 +100,11 @@ def _render_bell_inner(user_id: int):
                         if is_unread:
                             if st.button("Mark read", key=f"bell_read_{nid}", use_container_width=True):
                                 mark_in_app_notification_read(nid, user_id, is_read=True)
-                                fragment_rerun()
+                                st.rerun()
                         else:
                             if st.button("Mark unread", key=f"bell_unread_{nid}", use_container_width=True):
                                 mark_in_app_notification_read(nid, user_id, is_read=False)
-                                fragment_rerun()
+                                st.rerun()
                     with b_cols[1]:
                         if item.get("action_page"):
                             if st.button(item.get("action_label") or "Open", key=f"bell_nav_{nid}", use_container_width=True):
@@ -119,13 +118,11 @@ def _render_bell_inner(user_id: int):
                                 reminder_service.mark_dose_taken(dose_id, user_id=user_id, patient_id=patient_id)
                                 mark_in_app_notification_read(nid, user_id, is_read=True)
                                 st.session_state.patient_dirty = True
-                                if hasattr(st, "toast"):
-                                    st.toast("Dose marked as Taken ✓", icon="✅")
-                                fragment_rerun()
+                                st.rerun()
                     with b_cols[3]:
                         if st.button("🗑️ Delete", key=f"bell_del_{nid}", use_container_width=True):
                             delete_in_app_notification(nid, user_id)
-                            fragment_rerun()
+                            st.rerun()
 
         st.divider()
         if st.button("View All Notifications →", key="bell_view_all", type="primary", use_container_width=True):

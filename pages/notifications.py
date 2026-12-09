@@ -48,7 +48,7 @@ def render_notifications_page():
             if unread > 0 and st.button("✓ Mark All as Read", key="nc_mark_all", use_container_width=True, type="primary"):
                 mark_all_in_app_notifications_read(user_id)
                 flash_feedback("All notifications marked as read.", icon="✅", scope_key="notif_center")
-                fragment_rerun()
+                st.rerun()
         with top3:
             if st.button("⚙️ Notification Settings", key="nc_to_settings", use_container_width=True):
                 st.session_state.current_page = "profile"
@@ -129,11 +129,11 @@ def render_notifications_page():
                     if is_unread:
                         if st.button("Mark Read", key=f"nc_read_{nid}", use_container_width=True):
                             mark_in_app_notification_read(nid, user_id, is_read=True)
-                            fragment_rerun()
+                            st.rerun()
                     else:
                         if st.button("Mark Unread", key=f"nc_unread_{nid}", use_container_width=True):
                             mark_in_app_notification_read(nid, user_id, is_read=False)
-                            fragment_rerun()
+                            st.rerun()
 
                     if item.get("action_page"):
                         if st.button(item.get("action_label") or "Open Section", key=f"nc_open_{nid}", use_container_width=True):
@@ -145,12 +145,12 @@ def render_notifications_page():
                         if st.button("Archive", key=f"nc_arch_{nid}", use_container_width=True):
                             archive_in_app_notification(nid, user_id)
                             flash_feedback("Notification archived.", level="info", icon="📦", scope_key="notif_center")
-                            fragment_rerun()
+                            st.rerun()
 
                     if st.button("🗑️ Delete", key=f"nc_del_{nid}", use_container_width=True):
                         delete_in_app_notification(nid, user_id)
                         flash_feedback("Notification removed.", level="info", icon="🗑️", scope_key="notif_center")
-                        fragment_rerun()
+                        st.rerun()
 
                 dose_id = item.get("related_dose_id")
                 if dose_id and item.get("dose_status") in ("scheduled", "snoozed") and patient_id:
@@ -161,27 +161,24 @@ def render_notifications_page():
                             mark_in_app_notification_read(nid, user_id, is_read=True)
                             st.session_state.patient_dirty = True
                             flash_feedback("Dose marked as Taken ✓", icon="✅", scope_key="notif_center")
-                            fragment_rerun()
+                            st.rerun()
                     with dc2:
                         if st.button("⏸️ Snooze 15m", key=f"nc_snooze_{nid}", use_container_width=True):
                             reminder_service.snooze_dose(dose_id, minutes=15, user_id=user_id, patient_id=patient_id)
                             st.session_state.patient_dirty = True
                             flash_feedback("Dose snoozed for 15 minutes ⏸️", level="info", icon="⏸️", scope_key="notif_center")
-                            fragment_rerun()
+                            st.rerun()
                     with dc3:
                         if st.button("✕ Mark Missed", key=f"nc_miss_{nid}", use_container_width=True):
                             reminder_service.mark_dose_missed(dose_id, user_id=user_id, patient_id=patient_id)
                             mark_in_app_notification_read(nid, user_id, is_read=True)
                             st.session_state.patient_dirty = True
                             flash_feedback("Dose marked as Missed.", level="warning", icon="⚠️", scope_key="notif_center")
-                            fragment_rerun()
+                            st.rerun()
 
         if len(items) >= page_size:
             if st.button("Load More Notifications", key="nc_load_more", use_container_width=True):
                 st.session_state.nc_limit = page_size + 20
-                fragment_rerun()
+                st.rerun()
 
-    if hasattr(st, "fragment"):
-        st.fragment(_notifications_center_body)()
-    else:
-        _notifications_center_body()
+    _notifications_center_body()
